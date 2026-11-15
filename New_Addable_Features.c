@@ -141,43 +141,13 @@ void read_database(void)
 	}
 	
 }
-int main(void){
-							// Change to allow resistor, and inductor etc... to be dynamically scaled arrays :D
+
+int main(void) 
+{
+read_database();
 
 
-	Component custom_one[45]   = {{NULL, 0, 0}};
-	Component custom_two[45]   = {{NULL, 0, 0}};
-	Component custom_three[45] = {{NULL, 0, 0}};
-	int custom_buffers_used = 0;
-
-	ComponentCategory *catalog = NULL;
-	int running = 1;
-	int choice;
-
-	read_database();
-#if 0	
-	Component *list = NULL;
-
-	list = add_component(list, "10K Resistor", 150, "Ohms");
-	list = add_component(list, "1K Resistor", 100, "Ohms");
-	list = add_component(list, "100 Resistor", 75, "Ohms");
-	add_category("Resistors", list);
-	
-	list = NULL;
-	list = add_component(list, "100uH Inductor", 100, "Henries");
-	list = add_component(list, "10uH Inductor", 10, "Henries");
-	add_category("Inductors", list);
-
-
-	list = NULL;
-	list = add_component(list, "Switch", 20, "In Stock");
-	add_category("Switches", list);
-
-#endif
-	
-
-	// Component Category Selection
-#if 0 
+#if 0
 	while (running) {
 		printf("\n=========================\n");
 		printf("     Component Catalog   \n");
