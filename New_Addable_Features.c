@@ -15,6 +15,7 @@ typedef struct category {
 	Component *components;
 } ComponentCategory;
 
+ComponentCategory *catalog = NULL;
 
 int add_category(char *name, Component *components)
 {
@@ -24,7 +25,7 @@ int add_category(char *name, Component *components)
 	if (new == NULL) exit(10);
 
 	new->category_name = name;
-	new->component     = Component;
+	new->components     = components;
 
 	new->next          = catalog;
 	catalog            = new;
@@ -54,6 +55,7 @@ Component * add_component(Component *list, const char *name, int quantity, const
 int main(void){
 							// Change to allow resistor, and inductor etc... to be dynamically scaled arrays :D
 
+
 	Component custom_one[45]   = {{NULL, 0, 0}};
 	Component custom_two[45]   = {{NULL, 0, 0}};
 	Component custom_three[45] = {{NULL, 0, 0}};
@@ -63,7 +65,7 @@ int main(void){
 	int running = 1;
 	int choice;
 
-	component *list = NULL;
+	Component *list = NULL;
 
 	list = add_component(list, "10K Resistor", 150, "Ohms");
 	list = add_component(list, "1K Resistor", 100, "Ohms");
@@ -81,6 +83,7 @@ int main(void){
 	add_category("Switches", list);
 
 	// Component Category Selection
+#if 0 
 	while (running) {
 		printf("\n=========================\n");
 		printf("     Component Catalog   \n");
@@ -203,7 +206,8 @@ int main(void){
 			while(getchar() != '\n');
 		}
 	  }
-     }	
+     }
+#endif	
 	printf("Exiting Program. Goodbye!\n");
 	return 0;
 }
