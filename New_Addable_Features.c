@@ -1,6 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
-
+#include <string.h>
 
 typedef struct component {
 	struct component *next;
@@ -33,7 +33,20 @@ int add_category(char *name, Component *components)
 	return 0;
 }
 
-Component * add_component(Component *list, const char *name, int quantity, const char *unit)
+ComponentCategory *getcategory(char *name) 
+{
+	
+	ComponentCategory *catt;	
+	
+	for (catt = catalog; catt; catt = catt->next) {
+		if (strcmp(name, catt->category_name) == 0) {
+			return catt;
+		}
+	}
+	return NULL;
+}
+
+int add_component(ComponentCategory *catt, const char *name, int quantity, const char *unit)
 {
 	Component *new;
 
@@ -44,9 +57,10 @@ Component * add_component(Component *list, const char *name, int quantity, const
 	new->quantity    = quantity;
 	new->unit	 = unit;
 
-	new->next        = list;
+	new->next        = catt->components;
+	catt->components = new;
 	
-	return new;
+	return 0;
 
 }
 
@@ -76,8 +90,57 @@ void save_database(void)
 	fclose(f);	
 }
 
+void read_database(void)
+{
+	FILE *f;
+	char buffer[255];
+	char *ct_name;
+	char *cm_name;
+	char *quantity;
+	char *unit;
+	char *ptr;
+	ComponentCategory *catt;
 
+	f = fopen(DB_FILE, "r");
+	if (f == NULL){
+		printf("Failed to open database for reading\n");
+		exit(1);
+	}
+	while (!feof(f)) {
+		buffer[0] = 0;
+		fgets(buffer, sizeof(buffer) - 1, f);
+		if (buffer[0] == 0)
+			continue;
+		buffer[strlen(buffer) - 1] = '\0';
+	//	printf("%s\n", buffer);
 
+		ct_name = buffer;
+		ptr = strchr(ct_name, ',');
+		*ptr = 0;
+	//	printf("%s\n", ct_name);
+		
+		cm_name = ptr + 1;
+		ptr = strchr(cm_name, ',');
+		*ptr = 0;
+	//	printf("%s\n", cm_name);
+
+		quantity = ptr + 1;
+		ptr = strchr(quantity, ',');
+		*ptr = 0;
+	//	printf("%s\n", quantity);
+
+		unit = ptr + 1;
+	//	printf("%s\n\n", unit);
+
+		catt = getcategory(ct_name);
+		if (catt == NULL) {
+			add_category(strdup(ct_name), NULL);
+		}
+
+		add_component(getcategory(ct_name), cm_name, strtol(quantity, NULL, 10), unit);
+	}
+	
+}
 int main(void){
 							// Change to allow resistor, and inductor etc... to be dynamically scaled arrays :D
 
@@ -91,6 +154,8 @@ int main(void){
 	int running = 1;
 	int choice;
 
+	read_database();
+#if 0	
 	Component *list = NULL;
 
 	list = add_component(list, "10K Resistor", 150, "Ohms");
@@ -108,8 +173,8 @@ int main(void){
 	list = add_component(list, "Switch", 20, "In Stock");
 	add_category("Switches", list);
 
-
-	save_database();
+#endif
+	
 
 	// Component Category Selection
 #if 0 
