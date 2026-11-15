@@ -50,6 +50,32 @@ Component * add_component(Component *list, const char *name, int quantity, const
 
 }
 
+#define DB_FILE "database.db"
+
+void save_database(void)
+{
+	FILE *f;
+	ComponentCategory *cc;
+	Component *cm;
+	
+	f = fopen(DB_FILE, "w");
+	if (f == NULL){
+		printf("Failed to open database for writing!\n");
+		exit(1);
+	}
+
+	cc = catalog;
+	while (cc) {
+		cm = cc->components;
+		while (cm) {
+			fprintf(f, "%s,%s,%d,%s\n", cc->category_name, cm->name, cm->quantity, cm->unit);
+			cm = cm->next;
+		}
+		cc = cc->next;
+	}
+	fclose(f);	
+}
+
 
 
 int main(void){
@@ -81,6 +107,9 @@ int main(void){
 	list = NULL;
 	list = add_component(list, "Switch", 20, "In Stock");
 	add_category("Switches", list);
+
+
+	save_database();
 
 	// Component Category Selection
 #if 0 
