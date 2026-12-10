@@ -1,8 +1,15 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include <errno.h>
 #include <limits.h>
+#include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
+#include <termios.h>
+#include <unistd.h>
 
 #define DB_FILE "database.db"
 #define LINE_BUF_SIZE 256
@@ -213,23 +220,274 @@ static void read_database(void)
 	fclose(f);
 }
 
-static int read_line(const char *prompt, char *buf, size_t size)
+typedef enum {
+	MENU_ACT_NONE = 0,
+	MENU_ACT_UP,
+	MENU_ACT_DOWN,
+	MENU_ACT_SELECT,
+	MENU_ACT_BACK,
+	MENU_ACT_EOF
+} MenuAction;
+
+static struct termios orig_termios;
+static int is_stdin_tty = 0;
+static int is_stdout_tty = 0;
+static int raw_mode_active = 0;
+
+static void terminal_restore(void)
 {
-	printf("%s", prompt);
-	if (fgets(buf, (int)size, stdin) == NULL) {
-		return 0;
+	if (is_stdin_tty && raw_mode_active) {
+		tcsetattr(STDIN_FILENO, TCSANOW, &orig_termios);
+		raw_mode_active = 0;
+	}
+}
+
+static void terminal_signal_handler(int sig)
+{
+	if (is_stdin_tty && raw_mode_active) {
+		tcsetattr(STDIN_FILENO, TCSANOW, &orig_termios);
+	}
+	_exit(128 + sig);
+}
+
+static void terminal_init(void)
+{
+	is_stdin_tty = isatty(STDIN_FILENO);
+	is_stdout_tty = isatty(STDOUT_FILENO);
+	if (!is_stdin_tty) {
+		return;
 	}
 
-	size_t len = strlen(buf);
-	if (len > 0 && buf[len - 1] == '\n') {
-		buf[len - 1] = '\0';
-		if (len >= 2 && buf[len - 2] == '\r') {
-			buf[len - 2] = '\0';
+	if (tcgetattr(STDIN_FILENO, &orig_termios) == -1) {
+		is_stdin_tty = 0;
+		return;
+	}
+
+	atexit(terminal_restore);
+
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = terminal_signal_handler;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGTERM, &sa, NULL);
+}
+
+static void terminal_set_raw_mode(void)
+{
+	if (!is_stdin_tty || raw_mode_active) {
+		return;
+	}
+
+	struct termios raw = orig_termios;
+	raw.c_lflag &= (tcflag_t)~(ICANON | ECHO);
+	raw.c_cc[VMIN] = 1;
+	raw.c_cc[VTIME] = 0;
+
+	if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
+		raw_mode_active = 1;
+	}
+}
+
+static void terminal_set_canonical_mode(void)
+{
+	if (!is_stdin_tty || !raw_mode_active) {
+		return;
+	}
+
+	if (tcsetattr(STDIN_FILENO, TCSANOW, &orig_termios) == 0) {
+		raw_mode_active = 0;
+	}
+}
+
+static char *format_string(const char *fmt, ...)
+{
+	va_list args;
+	va_start(args, fmt);
+	int needed = vsnprintf(NULL, 0, fmt, args);
+	va_end(args);
+
+	if (needed < 0) {
+		fprintf(stderr, "Formatting error!\n");
+		exit(10);
+	}
+
+	char *buf = malloc((size_t)needed + 1);
+	if (buf == NULL) {
+		fprintf(stderr, "Out of memory!\n");
+		exit(10);
+	}
+
+	va_start(args, fmt);
+	vsnprintf(buf, (size_t)needed + 1, fmt, args);
+	va_end(args);
+	return buf;
+}
+
+static void free_string_array(char **arr, int count)
+{
+	for (int i = 0; i < count; i++) {
+		free(arr[i]);
+	}
+	free(arr);
+}
+
+static int read_byte_blocking(unsigned char *out)
+{
+	while (1) {
+		ssize_t n = read(STDIN_FILENO, out, 1);
+		if (n == 1) {
+			return 1;
 		}
-	} else {
-		int ch;
-		while ((ch = getchar()) != '\n' && ch != EOF) {
+		if (n == 0) {
+			return 0;
 		}
+		if (errno == EINTR) {
+			continue;
+		}
+		return 0;
+	}
+}
+
+static int has_pending_input(int timeout_ms)
+{
+	fd_set rfds;
+	FD_ZERO(&rfds);
+	FD_SET(STDIN_FILENO, &rfds);
+
+	struct timeval tv;
+	tv.tv_sec = timeout_ms / 1000;
+	tv.tv_usec = (timeout_ms % 1000) * 1000;
+
+	int rc = select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv);
+	return rc > 0 && FD_ISSET(STDIN_FILENO, &rfds);
+}
+
+/*
+ * Reads a single button/key press in non-canonical mode (rising-edge trigger:
+ * acts immediately on press without waiting for Enter).
+ */
+static MenuAction read_menu_action(void)
+{
+	terminal_set_raw_mode();
+
+	unsigned char c = 0;
+	if (!read_byte_blocking(&c)) {
+		return MENU_ACT_EOF;
+	}
+
+	if (c == '\x1b') {
+		if (!has_pending_input(30)) {
+			return MENU_ACT_BACK;
+		}
+
+		unsigned char c2 = 0;
+		if (!read_byte_blocking(&c2)) {
+			return MENU_ACT_EOF;
+		}
+
+		if (c2 == '[' || c2 == 'O') {
+			if (!has_pending_input(30)) {
+				return MENU_ACT_NONE;
+			}
+
+			unsigned char c3 = 0;
+			if (!read_byte_blocking(&c3)) {
+				return MENU_ACT_EOF;
+			}
+
+			if (c3 >= '0' && c3 <= '9') {
+				/* Drain extended CSI sequence (e.g. \x1b[1;5A or \x1b[5~) */
+				while (has_pending_input(10)) {
+					unsigned char ext = 0;
+					if (!read_byte_blocking(&ext)) {
+						return MENU_ACT_EOF;
+					}
+					if ((ext >= 'A' && ext <= 'Z') ||
+					    (ext >= 'a' && ext <= 'z') || ext == '~') {
+						c3 = ext;
+						break;
+					}
+				}
+			}
+
+			switch (c3) {
+			case 'A':
+				return MENU_ACT_UP;
+			case 'B':
+				return MENU_ACT_DOWN;
+			case 'C':
+				return MENU_ACT_SELECT;
+			case 'D':
+				return MENU_ACT_BACK;
+			default:
+				return MENU_ACT_NONE;
+			}
+		}
+
+		return MENU_ACT_NONE;
+	}
+
+	switch (c) {
+	case 'w':
+	case 'W':
+	case 'k':
+	case 'K':
+		return MENU_ACT_UP;
+	case 's':
+	case 'S':
+	case 'j':
+	case 'J':
+		return MENU_ACT_DOWN;
+	case ' ':
+	case 'd':
+	case 'D':
+	case '\n':
+	case '\r':
+		return MENU_ACT_SELECT;
+	case 'a':
+	case 'A':
+	case 'q':
+	case 'Q':
+	case '\b':
+	case 127:
+		return MENU_ACT_BACK;
+	default:
+		return MENU_ACT_NONE;
+	}
+}
+
+static int read_line(const char *prompt, char *buf, size_t size)
+{
+	terminal_set_canonical_mode();
+
+	printf("%s", prompt);
+	fflush(stdout);
+
+	size_t idx = 0;
+	int got_any = 0;
+	unsigned char ch = 0;
+
+	while (1) {
+		int ok = read_byte_blocking(&ch);
+		if (!ok) {
+			if (!got_any) {
+				return 0;
+			}
+			break;
+		}
+		got_any = 1;
+		if (ch == '\n') {
+			break;
+		}
+		if (idx + 1 < size) {
+			buf[idx++] = (char)ch;
+		}
+	}
+
+	buf[idx] = '\0';
+	if (idx > 0 && buf[idx - 1] == '\r') {
+		buf[idx - 1] = '\0';
 	}
 
 	return 1;
@@ -277,53 +535,142 @@ static int read_int(const char *prompt, int *out, int *eof)
 	return 1;
 }
 
-static int list_categories(const char *prefix)
+/*
+ * Renders an interactive menu and returns:
+ *   0 .. item_count - 1 : selected item index
+ *  -1                   : back/cancel action
+ *  -2                   : EOF on input
+ */
+static int run_menu(const char *title,
+                    const char *subtitle,
+                    const char *const *items,
+                    int item_count,
+                    int *cursor,
+                    char *status_msg)
+{
+	if (item_count <= 0) {
+		return -1;
+	}
+
+	if (*cursor < 0 || *cursor >= item_count) {
+		*cursor = 0;
+	}
+
+	while (1) {
+		if (is_stdout_tty) {
+			printf("\x1b[2J\x1b[H");
+		} else {
+			printf("\n");
+		}
+
+		printf("========================================\n");
+		printf("  %s\n", title);
+		printf("========================================\n");
+		if (subtitle != NULL && subtitle[0] != '\0') {
+			printf("%s\n", subtitle);
+		}
+
+		for (int i = 0; i < item_count; i++) {
+			if (i == *cursor) {
+				if (is_stdout_tty) {
+					printf("  \x1b[1;36m>\x1b[0m \x1b[7m %s \x1b[0m\n", items[i]);
+				} else {
+					printf("  > %s\n", items[i]);
+				}
+			} else {
+				printf("    %s\n", items[i]);
+			}
+		}
+
+		if (status_msg != NULL && status_msg[0] != '\0') {
+			printf("\n  [Status] %s\n", status_msg);
+		}
+
+		printf("\nControls: [Up/Down or W/S] Move  [Space/Right/D/Enter] Select  [Esc/Left/A/Q] Back\n");
+		fflush(stdout);
+
+		MenuAction act = read_menu_action();
+		if (act == MENU_ACT_EOF) {
+			return -2;
+		}
+
+		if (status_msg != NULL && act != MENU_ACT_NONE) {
+			status_msg[0] = '\0';
+		}
+
+		switch (act) {
+		case MENU_ACT_UP:
+			*cursor = (*cursor - 1 + item_count) % item_count;
+			break;
+		case MENU_ACT_DOWN:
+			*cursor = (*cursor + 1) % item_count;
+			break;
+		case MENU_ACT_SELECT:
+			return *cursor;
+		case MENU_ACT_BACK:
+			return -1;
+		case MENU_ACT_NONE:
+		default:
+			break;
+		}
+	}
+}
+
+static int count_categories(void)
 {
 	int count = 0;
 	for (ComponentCategory *cat = catalog; cat != NULL; cat = cat->next) {
-		printf("[%d] %s%s\n", count + 1, prefix, cat->category_name);
 		count++;
 	}
 	return count;
 }
 
-static int list_components(ComponentCategory *cat)
+static int count_components(const ComponentCategory *cat)
 {
 	int count = 0;
 	for (Component *c = cat->components; c != NULL; c = c->next) {
-		printf("[%d] %s -> Quantity: %d %s\n", count + 1, c->name, c->quantity, c->unit);
 		count++;
 	}
 	return count;
 }
 
-static void handle_add_menu(void)
+static int handle_add_menu(char *status_msg, size_t status_size)
 {
-	printf("\n==== Add Menu ====\n");
-	int cat_count = list_categories("Add to existing category: ");
-	printf("[%d] Create a BRAND NEW category\n", cat_count + 1);
-	printf("[0] Back to main menu\n");
-
-	int add_choice = 0;
-	int eof = 0;
-	if (!read_int("Select Option: ", &add_choice, &eof)) {
-		if (!eof) {
-			printf("Invalid Input.\n");
-		}
-		return;
+	int cat_count = count_categories();
+	int total_items = cat_count + 2;
+	char **labels = malloc((size_t)total_items * sizeof(char *));
+	if (labels == NULL) {
+		fprintf(stderr, "Out of memory!\n");
+		exit(10);
 	}
 
-	if (add_choice == 0) {
-		return;
+	int idx = 0;
+	for (ComponentCategory *cat = catalog; cat != NULL; cat = cat->next) {
+		labels[idx++] = format_string("Add to existing category: %s", cat->category_name);
+	}
+	labels[idx++] = copy_string("Create a BRAND NEW category");
+	labels[idx++] = copy_string("Back to main menu");
+
+	int cursor = 0;
+	int choice = run_menu("Add Menu", NULL, (const char *const *)labels, total_items, &cursor, status_msg);
+	free_string_array(labels, total_items);
+
+	if (choice == -2) {
+		return -1;
+	}
+	if (choice == -1 || choice == cat_count + 1) {
+		return 0;
 	}
 
 	ComponentCategory *target_cat = NULL;
-	if (add_choice >= 1 && add_choice <= cat_count) {
-		target_cat = get_category_by_index(add_choice - 1);
-	} else if (add_choice == cat_count + 1) {
+	if (choice >= 0 && choice < cat_count) {
+		target_cat = get_category_by_index(choice);
+	} else if (choice == cat_count) {
+		terminal_set_canonical_mode();
+		printf("\n--- Create New Category ---\n");
 		char cat_name[LINE_BUF_SIZE];
 		if (!read_nonempty_csv_field("Enter new category name: ", cat_name, sizeof(cat_name))) {
-			return;
+			return -1;
 		}
 		target_cat = get_category(cat_name);
 		if (target_cat != NULL) {
@@ -331,153 +678,178 @@ static void handle_add_menu(void)
 		} else {
 			target_cat = add_category(cat_name);
 		}
-	} else {
-		printf("Invalid Selection.\n");
-		return;
 	}
+
+	if (target_cat == NULL) {
+		return 0;
+	}
+
+	terminal_set_canonical_mode();
+	printf("\nAdding component to '%s'\n", target_cat->category_name);
 
 	char comp_name[LINE_BUF_SIZE];
 	if (!read_nonempty_csv_field("Enter component name: ", comp_name, sizeof(comp_name))) {
-		return;
+		return -1;
 	}
 
 	int qty = 0;
+	int eof = 0;
 	while (!read_int("Enter initial quantity: ", &qty, &eof)) {
 		if (eof) {
-			return;
+			return -1;
 		}
 		printf("Invalid quantity. Please enter an integer.\n");
 	}
 
 	char unit[LINE_BUF_SIZE];
 	if (!read_nonempty_csv_field("Enter unit (e.g., Ohms, Henries, In Stock): ", unit, sizeof(unit))) {
-		return;
+		return -1;
 	}
 
 	add_component(target_cat, comp_name, qty, unit);
 	save_database();
-	printf("Added '%s' (%d %s) to '%s'.\n", comp_name, qty, unit, target_cat->category_name);
+	snprintf(status_msg, status_size, "Added '%s' (%d %s) to '%s'.",
+	         comp_name, qty, unit, target_cat->category_name);
+	return 0;
 }
 
-static void handle_modify_category(ComponentCategory *selected_cat)
+static int handle_modify_category(ComponentCategory *selected_cat, char *status_msg, size_t status_size)
 {
-	while (!feof(stdin)) {
-		printf("\n--- %s ---\n", selected_cat->category_name);
-		int comp_count = list_components(selected_cat);
-		if (comp_count == 0) {
-			printf("(No components in this category)\n");
-		}
-		printf("[0] Back to Categories\n");
+	int cursor = 0;
 
-		int choice = 0;
-		int eof = 0;
-		if (!read_int("Select a Component Number: ", &choice, &eof)) {
-			if (eof) {
-				break;
-			}
-			printf("Invalid Input.\n");
-			continue;
+	while (1) {
+		int comp_count = count_components(selected_cat);
+		int total_items = comp_count + 1;
+		char **labels = malloc((size_t)total_items * sizeof(char *));
+		if (labels == NULL) {
+			fprintf(stderr, "Out of memory!\n");
+			exit(10);
 		}
 
-		if (choice == 0) {
-			break;
+		int idx = 0;
+		for (Component *c = selected_cat->components; c != NULL; c = c->next) {
+			labels[idx++] = format_string("%s -> Quantity: %d %s", c->name, c->quantity, c->unit);
+		}
+		labels[idx++] = copy_string("Back to Categories");
+
+		const char *subtitle = comp_count == 0 ? "(No components in this category)" : "Select a component:";
+		int choice = run_menu(selected_cat->category_name, subtitle,
+		                      (const char *const *)labels, total_items, &cursor, status_msg);
+		free_string_array(labels, total_items);
+
+		if (choice == -2) {
+			return -1;
+		}
+		if (choice == -1 || choice == comp_count) {
+			return 0;
 		}
 
-		Component *selected_comp = get_component_by_index(selected_cat, choice - 1);
+		Component *selected_comp = get_component_by_index(selected_cat, choice);
 		if (selected_comp == NULL) {
-			printf("Invalid Component Selection... Try Again.\n");
 			continue;
 		}
 
+		terminal_set_canonical_mode();
 		printf("\nModifying [%s]\n", selected_comp->name);
-		printf("Enter new quantity (%s): ", selected_comp->unit);
+
+		char prompt[LINE_BUF_SIZE];
+		snprintf(prompt, sizeof(prompt), "Enter new quantity (%s): ", selected_comp->unit);
 
 		int new_qty = 0;
-		if (read_int("", &new_qty, &eof)) {
+		int eof = 0;
+		if (read_int(prompt, &new_qty, &eof)) {
 			selected_comp->quantity = new_qty;
 			save_database();
-			printf("Successfully updated to %d %s!\n", new_qty, selected_comp->unit);
+			snprintf(status_msg, status_size, "Updated '%s' to %d %s!",
+			         selected_comp->name, new_qty, selected_comp->unit);
 		} else {
 			if (eof) {
-				break;
+				return -1;
 			}
-			printf("Invalid Value Entered.\n");
+			snprintf(status_msg, status_size, "Invalid value entered. Quantity unchanged.");
 		}
 	}
 }
 
-static void handle_modify_menu(void)
+static int handle_modify_menu(char *status_msg, size_t status_size)
 {
-	while (!feof(stdin)) {
-		if (catalog == NULL) {
-			printf("\nNo categories in catalog yet.\n");
-			return;
+	if (catalog == NULL) {
+		snprintf(status_msg, status_size, "No categories in catalog yet.");
+		return 0;
+	}
+
+	int cursor = 0;
+
+	while (1) {
+		int cat_count = count_categories();
+		int total_items = cat_count + 1;
+		char **labels = malloc((size_t)total_items * sizeof(char *));
+		if (labels == NULL) {
+			fprintf(stderr, "Out of memory!\n");
+			exit(10);
 		}
 
-		printf("\nSelect Category to Modify:\n");
-		list_categories("");
-		printf("[0] Return to main menu\n");
+		int idx = 0;
+		for (ComponentCategory *cat = catalog; cat != NULL; cat = cat->next) {
+			labels[idx++] = copy_string(cat->category_name);
+		}
+		labels[idx++] = copy_string("Back to main menu");
 
-		int cat_choice = 0;
-		int eof = 0;
-		if (!read_int("Select Category Number: ", &cat_choice, &eof)) {
-			if (eof) {
-				break;
-			}
-			printf("Invalid input...\n");
-			continue;
+		int choice = run_menu("Modify Category", "Select a category:",
+		                      (const char *const *)labels, total_items, &cursor, status_msg);
+		free_string_array(labels, total_items);
+
+		if (choice == -2) {
+			return -1;
+		}
+		if (choice == -1 || choice == cat_count) {
+			return 0;
 		}
 
-		if (cat_choice == 0) {
-			break;
-		}
-
-		ComponentCategory *selected_cat = get_category_by_index(cat_choice - 1);
+		ComponentCategory *selected_cat = get_category_by_index(choice);
 		if (selected_cat == NULL) {
-			printf("Invalid Category Selection\n");
 			continue;
 		}
 
-		handle_modify_category(selected_cat);
+		if (handle_modify_category(selected_cat, status_msg, status_size) == -1) {
+			return -1;
+		}
 	}
 }
 
 int main(void)
 {
+	terminal_init();
 	read_database();
 
-	int running = 1;
-	while (running && !feof(stdin)) {
-		printf("\n=========================\n");
-		printf("     Component Catalog   \n");
-		printf("=========================\n");
-		printf("[1] Add a new component or category\n");
-		printf("[2] Modify an existing category\n");
-		printf("[0] Exit Program\n");
+	const char *const main_items[] = {
+		"Add a new component or category",
+		"Modify an existing category",
+		"Exit Program"
+	};
+	int cursor = 0;
+	char status_msg[LINE_BUF_SIZE] = "";
 
-		int choice = 0;
-		int eof = 0;
-		if (!read_int("Select Option: ", &choice, &eof)) {
-			if (eof) {
-				break;
-			}
-			printf("Invalid Input, please enter a number.\n");
-			continue;
+	while (1) {
+		int choice = run_menu("Component Catalog", NULL, main_items, 3, &cursor, status_msg);
+		if (choice < 0 || choice == 2) {
+			break;
 		}
 
 		if (choice == 0) {
-			running = 0;
+			if (handle_add_menu(status_msg, sizeof(status_msg)) == -1) {
+				break;
+			}
 		} else if (choice == 1) {
-			handle_add_menu();
-		} else if (choice == 2) {
-			handle_modify_menu();
-		} else {
-			printf("Invalid selection. Please choose 0, 1, or 2.\n");
+			if (handle_modify_menu(status_msg, sizeof(status_msg)) == -1) {
+				break;
+			}
 		}
 	}
 
+	terminal_set_canonical_mode();
 	save_database();
 	free_catalog();
-	printf("Exiting Program. Goodbye!\n");
+	printf("\nExiting Program. Goodbye!\n");
 	return 0;
 }
