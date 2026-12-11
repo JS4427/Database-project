@@ -399,7 +399,17 @@ static void read_database(void)
 {
 	FILE *f = fopen(DB_FILE, "r");
 	if (f == NULL) {
-		printf("Failed to open database for reading\n");
+		if (errno == ENOENT) {
+			FILE *create = fopen(DB_FILE, "w");
+			if (create == NULL) {
+				perror("Failed to create database");
+				exit(1);
+			}
+			fclose(create);
+			rebuild_storage_grid();
+			return;
+		}
+		perror("Failed to open database for reading");
 		exit(1);
 	}
 
