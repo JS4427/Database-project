@@ -3,7 +3,6 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
-#include <math.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -514,10 +513,6 @@ typedef enum {
 	KEY_3,
 	KEY_LAYER_UP,
 	KEY_LAYER_DOWN,
-	KEY_SPIN_TOGGLE,
-	KEY_SPIN_LEFT,
-	KEY_SPIN_RIGHT,
-	KEY_SPIN_RESET,
 	KEY_EOF
 } InputKey;
 
@@ -527,10 +522,6 @@ typedef enum {
 	MENU_ACT_DOWN,
 	MENU_ACT_SELECT,
 	MENU_ACT_BACK,
-	MENU_ACT_SPIN_TOGGLE,
-	MENU_ACT_SPIN_LEFT,
-	MENU_ACT_SPIN_RIGHT,
-	MENU_ACT_SPIN_RESET,
 	MENU_ACT_EOF
 } MenuAction;
 
@@ -837,23 +828,6 @@ static int wait_for_input_key(int timeout_ms, InputKey *out_key)
 	case '_':
 		*out_key = KEY_LAYER_DOWN;
 		break;
-	case 'p':
-	case 'P':
-		*out_key = KEY_SPIN_TOGGLE;
-		break;
-	case '[':
-	case ',':
-	case '<':
-		*out_key = KEY_SPIN_LEFT;
-		break;
-	case ']':
-	case '.':
-	case '>':
-		*out_key = KEY_SPIN_RIGHT;
-		break;
-	case '0':
-		*out_key = KEY_SPIN_RESET;
-		break;
 	default:
 		*out_key = KEY_NONE;
 		break;
@@ -874,14 +848,6 @@ static MenuAction key_to_menu_action(InputKey key)
 	case KEY_LEFT:
 	case KEY_BACK:
 		return MENU_ACT_BACK;
-	case KEY_SPIN_TOGGLE:
-		return MENU_ACT_SPIN_TOGGLE;
-	case KEY_SPIN_LEFT:
-		return MENU_ACT_SPIN_LEFT;
-	case KEY_SPIN_RIGHT:
-		return MENU_ACT_SPIN_RIGHT;
-	case KEY_SPIN_RESET:
-		return MENU_ACT_SPIN_RESET;
 	case KEY_EOF:
 		return MENU_ACT_EOF;
 	case KEY_NONE:
@@ -1014,12 +980,6 @@ static int read_int_in_range_default(const char *prompt,
 
 #define VIEW_W 40
 #define VIEW_H 14
-#define VIEW_PI 3.14159265358979323846
-#define VIEW_DEFAULT_YAW 0.62
-#define VIEW_PITCH 0.42
-#define VIEW_YAW_STEP 0.18
-#define VIEW_AUTO_SPIN_STEP 0.08
-#define VIEW_SPIN_INTERVAL_MS 90
 
 enum {
 	STYLE_EMPTY = 0,
@@ -1030,43 +990,6 @@ enum {
 	STYLE_TARGET = 5,
 	STYLE_AXIS = 6
 };
-
-static double view_yaw = VIEW_DEFAULT_YAW;
-static int spin_enabled = 1;
-
-static void normalize_view_yaw(void)
-{
-	while (view_yaw >= 2.0 * VIEW_PI) {
-		view_yaw -= 2.0 * VIEW_PI;
-	}
-	while (view_yaw < 0.0) {
-		view_yaw += 2.0 * VIEW_PI;
-	}
-}
-
-static void handle_view_spin_key(InputKey key)
-{
-	switch (key) {
-	case KEY_SPIN_TOGGLE:
-		spin_enabled = !spin_enabled;
-		break;
-	case KEY_SPIN_LEFT:
-		spin_enabled = 0;
-		view_yaw -= VIEW_YAW_STEP;
-		normalize_view_yaw();
-		break;
-	case KEY_SPIN_RIGHT:
-		spin_enabled = 0;
-		view_yaw += VIEW_YAW_STEP;
-		normalize_view_yaw();
-		break;
-	case KEY_SPIN_RESET:
-		view_yaw = VIEW_DEFAULT_YAW;
-		break;
-	default:
-		break;
-	}
-}
 
 static const char *layer_label(int layer)
 {
@@ -1082,157 +1005,104 @@ static const char *layer_label(int layer)
 	}
 }
 
-static void project_3d_point(double x, double y, double z,
-                             double cyaw, double syaw,
-                             double cpitch, double spitch,
-                             int *out_sx, int *out_sy, double *out_depth)
-{
-	double rx = x * cyaw + z * syaw;
-	double rz = -x * syaw + z * cyaw;
-	double ry = y * cpitch - rz * spitch;
-	double depth = y * spitch + rz * cpitch;
-
-	double persp = 3.1 / (4.1 + depth);
-	double sx = (VIEW_W - 1) * 0.5 + rx * persp * 11.4;
-	double sy = (VIEW_H - 1) * 0.5 - ry * persp * 5.2;
-
-	*out_sx = (int)llround(sx);
-	*out_sy = (int)llround(sy);
-	*out_depth = depth;
-}
-
-static void canvas_put(char chars[VIEW_H][VIEW_W],
-                       unsigned char styles[VIEW_H][VIEW_W],
-                       double zbuf[VIEW_H][VIEW_W],
-                       int x, int y, double depth, char ch, unsigned char style)
+static void canvas_put_char(char chars[VIEW_H][VIEW_W],
+                            unsigned char styles[VIEW_H][VIEW_W],
+                            int x, int y, char ch, unsigned char style)
 {
 	if (x < 0 || x >= VIEW_W || y < 0 || y >= VIEW_H) {
 		return;
 	}
-	/* Higher priority styles always win ties or close depths for crisp nodes */
-	int existing_style = styles[y][x];
-	if (existing_style == STYLE_TARGET && style != STYLE_TARGET) {
-		return;
-	}
-	if (style == STYLE_TARGET || existing_style == STYLE_EMPTY ||
-	    (style > existing_style && style >= STYLE_EMPTY_NODE && existing_style == STYLE_EDGE) ||
-	    (style >= existing_style && depth < zbuf[y][x] + 1e-6) ||
-	    (depth < zbuf[y][x] - 0.15 && style >= existing_style)) {
-		chars[y][x] = ch;
-		styles[y][x] = style;
-		zbuf[y][x] = depth;
-	}
+	chars[y][x] = ch;
+	styles[y][x] = style;
 }
 
-static void canvas_draw_line(char chars[VIEW_H][VIEW_W],
-                             unsigned char styles[VIEW_H][VIEW_W],
-                             double zbuf[VIEW_H][VIEW_W],
-                             int x0, int y0, double z0,
-                             int x1, int y1, double z1,
-                             unsigned char style)
+static void canvas_put_str(char chars[VIEW_H][VIEW_W],
+                           unsigned char styles[VIEW_H][VIEW_W],
+                           int x, int y, const char *s, unsigned char style)
 {
-	int dx = abs(x1 - x0);
-	int dy = abs(y1 - y0);
-	int sx = (x0 < x1) ? 1 : -1;
-	int sy = (y0 < y1) ? 1 : -1;
-	int err = dx - dy;
-	int steps = (dx > dy) ? dx : dy;
-
-	char ch = '.';
-	if (steps > 0) {
-		if (dy == 0 || dx > dy * 2) {
-			ch = '-';
-		} else if (dx == 0 || dy > dx * 2) {
-			ch = '|';
-		} else {
-			ch = ((x1 - x0) * (y1 - y0) > 0) ? '\\' : '/';
-		}
-	}
-
-	int step = 0;
-	while (1) {
-		double t = (steps > 0) ? ((double)step / (double)steps) : 0.0;
-		double z = z0 + (z1 - z0) * t;
-		canvas_put(chars, styles, zbuf, x0, y0, z + 0.05, ch, style);
-		if (x0 == x1 && y0 == y1) {
-			break;
-		}
-		int e2 = err * 2;
-		if (e2 > -dy) {
-			err -= dy;
-			x0 += sx;
-		}
-		if (e2 < dx) {
-			err += dx;
-			y0 += sy;
-		}
-		step++;
+	for (int i = 0; s[i] != '\0'; i++) {
+		canvas_put_char(chars, styles, x + i, y, s[i], style);
 	}
 }
 
+static void canvas_hline(char chars[VIEW_H][VIEW_W],
+                         unsigned char styles[VIEW_H][VIEW_W],
+                         int x0, int x1, int y, char ch, unsigned char style)
+{
+	for (int x = x0; x <= x1; x++) {
+		canvas_put_char(chars, styles, x, y, ch, style);
+	}
+}
+
+/*
+ * Renders a fixed, front-facing oblique 3D shelf cabinet (non-rotating).
+ * Orientation matches the layer slices below:
+ *   - Columns c1..c3 run left to right along the front face
+ *   - Layers  L1..L3 run bottom to top
+ *   - Rows    r1..r3 run back (r1) to front (r3), so (c2, r3, L2) is the
+ *     middle element of the front-facing side.
+ */
 static void render_cube_canvas(char chars[VIEW_H][VIEW_W],
                                unsigned char styles[VIEW_H][VIEW_W],
                                int hl_col, int hl_row, int hl_layer, int hl_sub)
 {
-	double zbuf[VIEW_H][VIEW_W];
 	for (int y = 0; y < VIEW_H; y++) {
 		for (int x = 0; x < VIEW_W; x++) {
 			chars[y][x] = ' ';
 			styles[y][x] = STYLE_EMPTY;
-			zbuf[y][x] = 1e9;
 		}
 	}
 
-	double cyaw = cos(view_yaw);
-	double syaw = sin(view_yaw);
-	double cpitch = cos(VIEW_PITCH);
-	double spitch = sin(VIEW_PITCH);
+	const int fx0 = 4, fx1 = 24;
+	const int bx0 = 7, bx1 = 27;
+	const int row_dx = 1;
+	static const int c_xs[GRID_COLS] = { 8, 14, 20 };
+	static const int layer_fy[GRID_LAYERS] = { 11, 7, 3 }; /* L1=bottom, L2=middle, L3=top */
 
-	static const double corners[8][3] = {
-		{ -1.0, -1.0, -1.0 },
-		{  1.0, -1.0, -1.0 },
-		{  1.0,  1.0, -1.0 },
-		{ -1.0,  1.0, -1.0 },
-		{ -1.0, -1.0,  1.0 },
-		{  1.0, -1.0,  1.0 },
-		{  1.0,  1.0,  1.0 },
-		{ -1.0,  1.0,  1.0 }
-	};
-	static const int edges[12][2] = {
-		{ 0, 1 }, { 1, 2 }, { 2, 3 }, { 3, 0 },
-		{ 4, 5 }, { 5, 6 }, { 6, 7 }, { 7, 4 },
-		{ 0, 4 }, { 1, 5 }, { 2, 6 }, { 3, 7 }
-	};
+	/* Draw the three horizontal layer shelves from bottom to top */
+	for (int l = 0; l < GRID_LAYERS; l++) {
+		int fy = layer_fy[l];
+		int by = fy - 3;
 
-	int c_sx[8], c_sy[8];
-	double c_z[8];
-	for (int i = 0; i < 8; i++) {
-		project_3d_point(corners[i][0], corners[i][1], corners[i][2],
-		                 cyaw, syaw, cpitch, spitch,
-		                 &c_sx[i], &c_sy[i], &c_z[i]);
+		canvas_hline(chars, styles, bx0, bx1, by, '-', STYLE_EDGE);
+		canvas_put_char(chars, styles, fx0 + row_dx, fy - 1, '/', STYLE_EDGE);
+		canvas_put_char(chars, styles, fx0 + 2 * row_dx, fy - 2, '/', STYLE_EDGE);
+		canvas_put_char(chars, styles, fx1 + row_dx, fy - 1, '/', STYLE_EDGE);
+		canvas_put_char(chars, styles, fx1 + 2 * row_dx, fy - 2, '/', STYLE_EDGE);
+		canvas_hline(chars, styles, fx0, fx1, fy, '-', STYLE_EDGE);
+
+		canvas_put_char(chars, styles, fx0, fy, '+', STYLE_EDGE);
+		canvas_put_char(chars, styles, fx1, fy, '+', STYLE_EDGE);
+		canvas_put_char(chars, styles, bx0, by, '+', STYLE_EDGE);
+		canvas_put_char(chars, styles, bx1, by, '+', STYLE_EDGE);
 	}
 
-	for (int e = 0; e < 12; e++) {
-		int a = edges[e][0];
-		int b = edges[e][1];
-		canvas_draw_line(chars, styles, zbuf,
-		                 c_sx[a], c_sy[a], c_z[a],
-		                 c_sx[b], c_sy[b], c_z[b], STYLE_EDGE);
+	/* Outer visible vertical edges (front-left, front-right, back-right) */
+	for (int y = 1; y < 11; y++) {
+		if (styles[y][fx0] == STYLE_EMPTY) {
+			canvas_put_char(chars, styles, fx0, y, '|', STYLE_EDGE);
+		}
+		if (styles[y][fx1] == STYLE_EMPTY) {
+			canvas_put_char(chars, styles, fx1, y, '|', STYLE_EDGE);
+		}
 	}
-	for (int i = 0; i < 8; i++) {
-		canvas_put(chars, styles, zbuf, c_sx[i], c_sy[i], c_z[i] + 0.02, '+', STYLE_EDGE);
+	for (int y = 1; y < 8; y++) {
+		if (styles[y][bx1] == STYLE_EMPTY) {
+			canvas_put_char(chars, styles, bx1, y, '|', STYLE_EDGE);
+		}
 	}
 
-	/* Plot the 3x3x3 storage bins */
-	static const double axis_pos[3] = { -0.66, 0.0, 0.66 };
+	/* Plot the 3x3x3 storage bins back-to-front so front nodes win cleanly */
+	int target_sx = -1;
+	int target_sy = -1;
+	char target_mid = '*';
+
 	for (int l = 0; l < GRID_LAYERS; l++) {
 		for (int r = 0; r < GRID_ROWS; r++) {
+			int d = GRID_ROWS - 1 - r; /* r1(back)=2, r2(mid)=1, r3(front)=0 */
 			for (int c = 0; c < GRID_COLS; c++) {
-				int sx = 0, sy = 0;
-				double depth = 0.0;
-				project_3d_point(axis_pos[c], axis_pos[l], axis_pos[r],
-				                 cyaw, syaw, cpitch, spitch,
-				                 &sx, &sy, &depth);
+				int sx = c_xs[c] + d * row_dx;
+				int sy = layer_fy[l] - d;
 
 				const StorageCell *cell = &storage_grid[l][r][c];
 				int used = 0;
@@ -1244,31 +1114,42 @@ static void render_cube_canvas(char chars[VIEW_H][VIEW_W],
 
 				int is_target = (c + 1 == hl_col && r + 1 == hl_row && l + 1 == hl_layer);
 				if (is_target) {
-					char mid = '*';
+					target_sx = sx;
+					target_sy = sy;
 					if (cell->sub_count > 1 && hl_sub >= 1 && hl_sub <= cell->sub_count) {
-						mid = (char)('0' + hl_sub);
+						target_mid = (char)('0' + hl_sub);
+					} else {
+						target_mid = '*';
 					}
-					canvas_put(chars, styles, zbuf, sx - 1, sy, depth - 1.0, '[', STYLE_TARGET);
-					canvas_put(chars, styles, zbuf, sx, sy, depth - 1.0, mid, STYLE_TARGET);
-					canvas_put(chars, styles, zbuf, sx + 1, sy, depth - 1.0, ']', STYLE_TARGET);
 				} else if (used > 0) {
 					char ch = (cell->sub_count > 1) ? (char)('0' + used) : 'o';
-					canvas_put(chars, styles, zbuf, sx, sy, depth, ch, STYLE_OCCUPIED);
+					canvas_put_char(chars, styles, sx, sy, ch, STYLE_OCCUPIED);
 				} else if (cell->sub_count > 1) {
-					canvas_put(chars, styles, zbuf, sx, sy, depth, ':', STYLE_MULTI_EMPTY);
+					canvas_put_char(chars, styles, sx, sy, ':', STYLE_MULTI_EMPTY);
 				} else {
-					canvas_put(chars, styles, zbuf, sx, sy, depth, '.', STYLE_EMPTY_NODE);
+					canvas_put_char(chars, styles, sx, sy, '.', STYLE_EMPTY_NODE);
 				}
 			}
 		}
 	}
 
-	/* Compact orientation tag for column 1 (multi-section column) */
-	int lbl_x = 0, lbl_y = 0;
-	double lbl_z = 0.0;
-	project_3d_point(-1.08, 0.0, -0.78, cyaw, syaw, cpitch, spitch, &lbl_x, &lbl_y, &lbl_z);
-	canvas_put(chars, styles, zbuf, lbl_x, lbl_y, lbl_z - 0.5, 'c', STYLE_AXIS);
-	canvas_put(chars, styles, zbuf, lbl_x + 1, lbl_y, lbl_z - 0.5, '1', STYLE_AXIS);
+	/* Draw target bracket highlight on top so it is always unobstructed */
+	if (target_sx >= 0 && target_sy >= 0) {
+		canvas_put_char(chars, styles, target_sx - 1, target_sy, '[', STYLE_TARGET);
+		canvas_put_char(chars, styles, target_sx, target_sy, target_mid, STYLE_TARGET);
+		canvas_put_char(chars, styles, target_sx + 1, target_sy, ']', STYLE_TARGET);
+	}
+
+	/* Axis orientation labels */
+	canvas_put_str(chars, styles, 1, 3, "L3", STYLE_AXIS);
+	canvas_put_str(chars, styles, 1, 7, "L2", STYLE_AXIS);
+	canvas_put_str(chars, styles, 1, 11, "L1", STYLE_AXIS);
+	canvas_put_str(chars, styles, c_xs[0] - 1, 12, "c1", STYLE_AXIS);
+	canvas_put_str(chars, styles, c_xs[1] - 1, 12, "c2", STYLE_AXIS);
+	canvas_put_str(chars, styles, c_xs[2] - 1, 12, "c3", STYLE_AXIS);
+	canvas_put_str(chars, styles, 29, 5, "r1 back", STYLE_AXIS);
+	canvas_put_str(chars, styles, 29, 6, "r2 mid", STYLE_AXIS);
+	canvas_put_str(chars, styles, 29, 7, "r3 front", STYLE_AXIS);
 }
 
 static void print_styled_canvas_row(const char chars[VIEW_H][VIEW_W],
@@ -1423,10 +1304,6 @@ static void print_right_panel_line(int line_idx,
                                    const Component *hl_comp)
 {
 	int has_cell = is_valid_grid_coord(hl_col, hl_row, hl_layer);
-	int yaw_deg = (int)llround(view_yaw * 180.0 / VIEW_PI) % 360;
-	if (yaw_deg < 0) {
-		yaw_deg += 360;
-	}
 
 	if (!has_cell) {
 		int bins_used = 0, slots_used = 0, slots_total = 0;
@@ -1436,9 +1313,8 @@ static void print_right_panel_line(int line_idx,
 			if (hl_comp != NULL) {
 				printf("Location: Unassigned");
 			} else {
-				printf("3D Matrix (%dx%dx%d)  Yaw:%3d deg [%s]",
-				       GRID_COLS, GRID_ROWS, GRID_LAYERS, yaw_deg,
-				       (is_stdout_tty && is_stdin_tty && spin_enabled) ? "SPIN" : "HOLD");
+				printf("3D Matrix (%dx%dx%d)  [Front View]",
+				       GRID_COLS, GRID_ROWS, GRID_LAYERS);
 			}
 			break;
 		case 1:
@@ -1469,9 +1345,6 @@ static void print_right_panel_line(int line_idx,
 		case 9:
 			printf("  .        : Empty single bin");
 			break;
-		case 11:
-			printf("Rotate: [P] Spin  [[/]] Step  [0] Reset");
-			break;
 		default:
 			break;
 		}
@@ -1500,7 +1373,7 @@ static void print_right_panel_line(int line_idx,
 		break;
 	case 1: {
 		const char *cls = (shown_cat != NULL) ? shown_cat->category_name : "Empty";
-		printf("Class: %.22s  Yaw:%3d", cls, yaw_deg);
+		printf("Class: %.28s", cls);
 		break;
 	}
 	case 2:
@@ -1569,15 +1442,6 @@ static void print_right_panel_line(int line_idx,
 				const char *nm = cell->slots[s] != NULL ? cell->slots[s]->name : "---";
 				printf("%s%d:%.7s", s == 0 ? "" : " ", s + 1, nm);
 			}
-		} else {
-			printf("[P] %s  [[/]] Rot  [0] Reset",
-			       (is_stdout_tty && is_stdin_tty && spin_enabled) ? "Pause" : "Spin");
-		}
-		break;
-	case 11:
-		if (cell->sub_count > 1) {
-			printf("[P] %s  [[/]] Rot  [0] Reset",
-			       (is_stdout_tty && is_stdin_tty && spin_enabled) ? "Pause" : "Spin");
 		}
 		break;
 	default:
@@ -1733,25 +1597,14 @@ static int run_menu_with_preview(const char *title,
 			printf("%s  [Status] %s%s", eol, status_msg, eol);
 		}
 
-		if (preview_fn != NULL) {
-			printf("%sControls: [W/S or Arrows] Move  [Enter/D] Select  [Q/A] Back  [P] Spin  [[/]] Rot  [0] Reset%s", eol, eol);
-		} else {
-			printf("%sControls: [Up/Down or W/S] Move  [Space/Right/D/Enter] Select  [Esc/Left/A/Q] Back%s", eol, eol);
-		}
+		printf("%sControls: [Up/Down or W/S] Move  [Space/Right/D/Enter] Select  [Esc/Left/A/Q] Back%s", eol, eol);
 		if (is_stdout_tty) {
 			printf("\x1b[J");
 		}
 		fflush(stdout);
 
-		int timeout_ms = (preview_fn != NULL && is_stdout_tty && is_stdin_tty && spin_enabled)
-		                     ? VIEW_SPIN_INTERVAL_MS
-		                     : -1;
 		MenuAction act = MENU_ACT_NONE;
-		if (!wait_for_menu_action(timeout_ms, &act)) {
-			view_yaw += VIEW_AUTO_SPIN_STEP;
-			normalize_view_yaw();
-			continue;
-		}
+		wait_for_menu_action(-1, &act);
 		if (act == MENU_ACT_EOF) {
 			return -2;
 		}
@@ -1771,26 +1624,6 @@ static int run_menu_with_preview(const char *title,
 			return *cursor;
 		case MENU_ACT_BACK:
 			return -1;
-		case MENU_ACT_SPIN_TOGGLE:
-			if (preview_fn != NULL) {
-				handle_view_spin_key(KEY_SPIN_TOGGLE);
-			}
-			break;
-		case MENU_ACT_SPIN_LEFT:
-			if (preview_fn != NULL) {
-				handle_view_spin_key(KEY_SPIN_LEFT);
-			}
-			break;
-		case MENU_ACT_SPIN_RIGHT:
-			if (preview_fn != NULL) {
-				handle_view_spin_key(KEY_SPIN_RIGHT);
-			}
-			break;
-		case MENU_ACT_SPIN_RESET:
-			if (preview_fn != NULL) {
-				handle_view_spin_key(KEY_SPIN_RESET);
-			}
-			break;
 		case MENU_ACT_NONE:
 		default:
 			break;
@@ -2382,22 +2215,14 @@ static int run_grid_explorer(void)
 			}
 		}
 
-		printf("%sControls: [Arrows/WASD] Bin  [E/C or +/-/PgUp/PgDn] Layer  [1/2/3/Tab] Sub%s", eol, eol);
-		printf("          [P] Spin/Pause  [[/]] Rotate  [0] Reset View  [Q/Esc] Back%s", eol);
+		printf("%sControls: [Arrows/WASD] Bin  [E/C or +/-/PgUp/PgDn] Layer  [1/2/3/Tab] Sub  [Q/Esc] Back%s", eol, eol);
 		if (is_stdout_tty) {
 			printf("\x1b[J");
 		}
 		fflush(stdout);
 
-		int timeout_ms = (is_stdout_tty && is_stdin_tty && spin_enabled)
-		                     ? VIEW_SPIN_INTERVAL_MS
-		                     : -1;
 		InputKey key = KEY_NONE;
-		if (!wait_for_input_key(timeout_ms, &key)) {
-			view_yaw += VIEW_AUTO_SPIN_STEP;
-			normalize_view_yaw();
-			continue;
-		}
+		wait_for_input_key(-1, &key);
 		switch (key) {
 		case KEY_EOF:
 			return -1;
@@ -2441,12 +2266,6 @@ static int run_grid_explorer(void)
 		case KEY_TAB:
 		case KEY_SELECT:
 			sub = (sub % cell->sub_count) + 1;
-			break;
-		case KEY_SPIN_TOGGLE:
-		case KEY_SPIN_LEFT:
-		case KEY_SPIN_RIGHT:
-		case KEY_SPIN_RESET:
-			handle_view_spin_key(key);
 			break;
 		case KEY_BACK:
 			return 0;
