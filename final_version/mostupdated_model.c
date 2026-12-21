@@ -988,7 +988,8 @@ enum {
 	STYLE_MULTI_EMPTY = 3,
 	STYLE_OCCUPIED = 4,
 	STYLE_TARGET = 5,
-	STYLE_AXIS = 6
+	STYLE_AXIS = 6,
+	STYLE_TARGET_BRACKET = 7
 };
 
 static const char *layer_label(int layer)
@@ -1095,7 +1096,8 @@ static void render_cube_canvas(char chars[VIEW_H][VIEW_W],
 	/* Plot the 3x3x3 storage bins back-to-front so front nodes win cleanly */
 	int target_sx = -1;
 	int target_sy = -1;
-	char target_mid = '*';
+	int target_sub_count = 1;
+	int target_sub = 1;
 
 	for (int l = 0; l < GRID_LAYERS; l++) {
 		for (int r = 0; r < GRID_ROWS; r++) {
@@ -1105,27 +1107,32 @@ static void render_cube_canvas(char chars[VIEW_H][VIEW_W],
 				int sy = layer_fy[l] - d;
 
 				const StorageCell *cell = &storage_grid[l][r][c];
-				int used = 0;
-				for (int s = 0; s < cell->sub_count; s++) {
-					if (cell->slots[s] != NULL) {
-						used++;
-					}
-				}
-
 				int is_target = (c + 1 == hl_col && r + 1 == hl_row && l + 1 == hl_layer);
 				if (is_target) {
 					target_sx = sx;
 					target_sy = sy;
-					if (cell->sub_count > 1 && hl_sub >= 1 && hl_sub <= cell->sub_count) {
-						target_mid = (char)('0' + hl_sub);
-					} else {
-						target_mid = '*';
+					target_sub_count = cell->sub_count;
+					target_sub = (hl_sub >= 1 && hl_sub <= cell->sub_count) ? hl_sub : 1;
+				}
+
+				if (cell->sub_count > 1) {
+					int start_x = sx - (cell->sub_count / 2);
+					for (int s = 0; s < cell->sub_count; s++) {
+						if (is_target && (s + 1 == target_sub)) {
+							canvas_put_char(chars, styles, start_x + s, sy,
+							                (char)('0' + target_sub), STYLE_TARGET);
+						} else if (cell->slots[s] != NULL) {
+							canvas_put_char(chars, styles, start_x + s, sy,
+							                'o', STYLE_OCCUPIED);
+						} else {
+							canvas_put_char(chars, styles, start_x + s, sy,
+							                ':', STYLE_MULTI_EMPTY);
+						}
 					}
-				} else if (used > 0) {
-					char ch = (cell->sub_count > 1) ? (char)('0' + used) : 'o';
-					canvas_put_char(chars, styles, sx, sy, ch, STYLE_OCCUPIED);
-				} else if (cell->sub_count > 1) {
-					canvas_put_char(chars, styles, sx, sy, ':', STYLE_MULTI_EMPTY);
+				} else if (is_target) {
+					canvas_put_char(chars, styles, sx, sy, '*', STYLE_TARGET);
+				} else if (cell->slots[0] != NULL) {
+					canvas_put_char(chars, styles, sx, sy, 'o', STYLE_OCCUPIED);
 				} else {
 					canvas_put_char(chars, styles, sx, sy, '.', STYLE_EMPTY_NODE);
 				}
@@ -1135,9 +1142,15 @@ static void render_cube_canvas(char chars[VIEW_H][VIEW_W],
 
 	/* Draw target bracket highlight on top so it is always unobstructed */
 	if (target_sx >= 0 && target_sy >= 0) {
-		canvas_put_char(chars, styles, target_sx - 1, target_sy, '[', STYLE_TARGET);
-		canvas_put_char(chars, styles, target_sx, target_sy, target_mid, STYLE_TARGET);
-		canvas_put_char(chars, styles, target_sx + 1, target_sy, ']', STYLE_TARGET);
+		if (target_sub_count > 1) {
+			int start_x = target_sx - (target_sub_count / 2);
+			canvas_put_char(chars, styles, start_x - 1, target_sy, '[', STYLE_TARGET_BRACKET);
+			canvas_put_char(chars, styles, start_x + target_sub_count, target_sy, ']', STYLE_TARGET_BRACKET);
+		} else {
+			canvas_put_char(chars, styles, target_sx - 1, target_sy, '[', STYLE_TARGET);
+			canvas_put_char(chars, styles, target_sx, target_sy, '*', STYLE_TARGET);
+			canvas_put_char(chars, styles, target_sx + 1, target_sy, ']', STYLE_TARGET);
+		}
 	}
 
 	/* Axis orientation labels */
@@ -1183,6 +1196,9 @@ static void print_styled_canvas_row(const char chars[VIEW_H][VIEW_W],
 			case STYLE_TARGET:
 				printf("\x1b[1;30;43m");
 				break;
+			case STYLE_TARGET_BRACKET:
+				printf("\x1b[1;33m");
+				break;
 			case STYLE_AXIS:
 				printf("\x1b[1;35m");
 				break;
@@ -1206,41 +1222,49 @@ static void print_cabinet_cell(int col, int row, int layer,
 	const StorageCell *cell = &storage_grid[layer - 1][row - 1][col - 1];
 	int is_target = (col == hl_col && row == hl_row && layer == hl_layer);
 
-	int used = 0;
-	for (int s = 0; s < cell->sub_count; s++) {
-		if (cell->slots[s] != NULL) {
-			used++;
-		}
-	}
-
 	int sub_total = cell->sub_count;
 	if (sub_total < 1) {
 		sub_total = 1;
 	} else if (sub_total > MAX_SUBSECTIONS) {
 		sub_total = MAX_SUBSECTIONS;
 	}
-	if (used > sub_total) {
-		used = sub_total;
+
+	if (sub_total > 1) {
+		for (int s = 0; s < sub_total; s++) {
+			if (s > 0) {
+				if (is_stdout_tty) {
+					printf("\x1b[2;33m|\x1b[0m");
+				} else {
+					putchar('|');
+				}
+			}
+			int is_slot_target = is_target && (hl_sub == s + 1 || (hl_sub < 1 && s == 0));
+			int is_used = (cell->slots[s] != NULL);
+			if (is_slot_target) {
+				if (is_stdout_tty) {
+					printf("\x1b[1;30;43m*\x1b[0m");
+				} else {
+					putchar('*');
+				}
+			} else if (is_used) {
+				if (is_stdout_tty) {
+					printf("\x1b[1;36mo\x1b[0m");
+				} else {
+					putchar('o');
+				}
+			} else {
+				if (is_stdout_tty) {
+					printf("\x1b[33m.\x1b[0m");
+				} else {
+					putchar('.');
+				}
+			}
+		}
+		return;
 	}
 
-	char text[32];
-	if (is_target) {
-		if (sub_total > 1 && hl_sub >= 1 && hl_sub <= sub_total) {
-			snprintf(text, sizeof(text), "*%d*", hl_sub);
-		} else {
-			snprintf(text, sizeof(text), ">*<");
-		}
-	} else if (used > 0) {
-		if (sub_total > 1) {
-			snprintf(text, sizeof(text), "%d/%d", used, sub_total);
-		} else {
-			snprintf(text, sizeof(text), " o ");
-		}
-	} else if (sub_total > 1) {
-		snprintf(text, sizeof(text), " : ");
-	} else {
-		snprintf(text, sizeof(text), " . ");
-	}
+	int is_used = (cell->slots[0] != NULL);
+	const char *text = is_target ? ">*<" : (is_used ? " o " : " . ");
 
 	if (!is_stdout_tty) {
 		printf("%-3.3s", text);
@@ -1249,20 +1273,54 @@ static void print_cabinet_cell(int col, int row, int layer,
 
 	if (is_target) {
 		printf("\x1b[1;30;43m%-3.3s\x1b[0m", text);
-	} else if (used > 0) {
+	} else if (is_used) {
 		printf("\x1b[1;36m%-3.3s\x1b[0m", text);
-	} else if (cell->sub_count > 1) {
-		printf("\x1b[33m%-3.3s\x1b[0m", text);
 	} else {
 		printf("\x1b[2m%-3.3s\x1b[0m", text);
 	}
 }
 
-static void print_drawer_border(int sub_count)
+static void print_styled_wall(const char *s)
 {
-	putchar('+');
+	if (is_stdout_tty) {
+		printf("\x1b[2m%s\x1b[0m", s);
+	} else {
+		printf("%s", s);
+	}
+}
+
+static void print_drawer_border(int sub_count, int inner_w)
+{
+	print_styled_wall("+");
 	for (int s = 0; s < sub_count; s++) {
-		printf("---------+");
+		if (is_stdout_tty) {
+			printf("\x1b[2m");
+		}
+		for (int i = 0; i < inner_w; i++) {
+			putchar('-');
+		}
+		putchar('+');
+		if (is_stdout_tty) {
+			printf("\x1b[0m");
+		}
+	}
+}
+
+static void print_drawer_slot_text(const char *text, int inner_w,
+                                   int is_active, int is_used, int badge_style)
+{
+	if (!is_stdout_tty) {
+		printf("%-*.*s", inner_w, inner_w, text);
+		return;
+	}
+	if (is_active) {
+		printf("%s%-*.*s\x1b[0m",
+		       badge_style ? "\x1b[1;30;43m" : "\x1b[1;33m",
+		       inner_w, inner_w, text);
+	} else if (is_used) {
+		printf("\x1b[1;36m%-*.*s\x1b[0m", inner_w, inner_w, text);
+	} else {
+		printf("\x1b[2m%-*.*s\x1b[0m", inner_w, inner_w, text);
 	}
 }
 
@@ -1334,16 +1392,19 @@ static void print_right_panel_line(int line_idx,
 			printf("Legend:");
 			break;
 		case 6:
-			printf("  [*]/[*]  : Target bin (sub #)");
+			printf("  [o2:] / [*] : Target (sub 1-3)");
 			break;
 		case 7:
-			printf("  1-3 / o  : Occupied bin");
+			printf("  o           : Occupied slot");
 			break;
 		case 8:
-			printf("  :        : Empty col-1 (3 subs)");
+			printf("  :           : Empty col-1 sub");
 			break;
 		case 9:
-			printf("  .        : Empty single bin");
+			printf("  .           : Empty single bin");
+			break;
+		case 10:
+			printf("  +-+-+-+     : Col-1 3-sub drawer");
 			break;
 		default:
 			break;
@@ -1359,10 +1420,12 @@ static void print_right_panel_line(int line_idx,
 		shown_comp = hl_comp;
 	}
 	const ComponentCategory *shown_cat = find_category_of_component(shown_comp);
+	int is_multi = (cell->sub_count > 1);
+	int inner_w = is_multi ? 10 : 16;
 
 	switch (line_idx) {
 	case 0:
-		if (cell->sub_count > 1) {
+		if (is_multi) {
 			printf("Bin (%d,%d,L%d %s)  [Sub %d/%d]",
 			       hl_col, hl_row, hl_layer, layer_label(hl_layer),
 			       active_sub, cell->sub_count);
@@ -1385,68 +1448,145 @@ static void print_right_panel_line(int line_idx,
 		}
 		break;
 	case 4:
-		printf("Drawer (%d,%d,L%d) [%d sub%s]:",
+		printf("Drawer (%d,%d,L%d) [%d sub-section%s]:",
 		       hl_col, hl_row, hl_layer, cell->sub_count,
 		       cell->sub_count == 1 ? "" : "s");
 		break;
 	case 5:
-		printf("   ");
-		print_drawer_border(cell->sub_count);
+		printf("    ");
+		print_drawer_border(cell->sub_count, inner_w);
 		break;
 	case 6:
-		printf("  /");
+		printf("   ");
+		print_styled_wall("/");
 		for (int s = 0; s < cell->sub_count; s++) {
-			const char *sname = cell->slots[s] != NULL ? cell->slots[s]->name : "empty";
-			if (is_stdout_tty && (s + 1 == active_sub)) {
-				printf("\x1b[1;33m %-7.7s \x1b[0m/", sname);
-			} else if (is_stdout_tty && cell->slots[s] == NULL) {
-				printf("\x1b[2m %-7.7s \x1b[0m/", sname);
+			char label[24];
+			if (is_multi) {
+				snprintf(label, sizeof(label), "  Sub %d   ", s + 1);
 			} else {
-				printf(" %-7.7s /", sname);
+				snprintf(label, sizeof(label), "   Single Bin   ");
 			}
+			print_drawer_slot_text(label, inner_w, s + 1 == active_sub,
+			                       cell->slots[s] != NULL, 0);
+			print_styled_wall("/");
 		}
-		putchar('|');
+		print_styled_wall("|");
 		break;
 	case 7:
-		printf(" ");
-		print_drawer_border(cell->sub_count);
-		printf(" |");
+		printf("  ");
+		print_styled_wall("/");
+		for (int s = 0; s < cell->sub_count; s++) {
+			char label[24];
+			if (cell->slots[s] != NULL) {
+				snprintf(label, sizeof(label), " %-*.*s ",
+				         inner_w - 2, inner_w - 2, cell->slots[s]->name);
+			} else if (is_multi) {
+				snprintf(label, sizeof(label), " (empty)  ");
+			} else {
+				snprintf(label, sizeof(label), "    (empty)     ");
+			}
+			print_drawer_slot_text(label, inner_w, s + 1 == active_sub,
+			                       cell->slots[s] != NULL, 0);
+			print_styled_wall("/");
+		}
+		print_styled_wall(" |");
 		break;
 	case 8:
-		printf(" |");
+		printf(" ");
+		print_styled_wall("/");
 		for (int s = 0; s < cell->sub_count; s++) {
-			if (s + 1 == active_sub) {
-				if (is_stdout_tty) {
-					printf("\x1b[1;30;43m  [*%d*]  \x1b[0m", s + 1);
-				} else {
-					printf("  [*%d*]  ", s + 1);
-				}
+			char label[24];
+			if (cell->slots[s] != NULL) {
+				char qty_raw[32];
+				snprintf(qty_raw, sizeof(qty_raw), "%d %s",
+				         cell->slots[s]->quantity, cell->slots[s]->unit);
+				snprintf(label, sizeof(label), " %-*.*s ",
+				         inner_w - 2, inner_w - 2, qty_raw);
+			} else if (is_multi) {
+				snprintf(label, sizeof(label), "   ----   ");
 			} else {
-				if (is_stdout_tty && cell->slots[s] == NULL) {
-					printf("\x1b[2m   [%d]   \x1b[0m", s + 1);
-				} else {
-					printf("   [%d]   ", s + 1);
-				}
+				snprintf(label, sizeof(label), "      ----      ");
 			}
-			putchar('|');
+			print_drawer_slot_text(label, inner_w, s + 1 == active_sub,
+			                       cell->slots[s] != NULL, 0);
+			print_styled_wall("/");
 		}
-		putchar('/');
+		print_styled_wall("  +");
 		break;
 	case 9:
-		printf(" ");
-		print_drawer_border(cell->sub_count);
+		print_drawer_border(cell->sub_count, inner_w);
+		print_styled_wall("  /");
 		break;
 	case 10:
-		if (cell->sub_count > 1) {
-			for (int s = 0; s < cell->sub_count; s++) {
-				const char *nm = cell->slots[s] != NULL ? cell->slots[s]->name : "---";
-				printf("%s%d:%.7s", s == 0 ? "" : " ", s + 1, nm);
+		print_styled_wall("|");
+		for (int s = 0; s < cell->sub_count; s++) {
+			char label[24];
+			if (is_multi) {
+				if (s + 1 == active_sub) {
+					snprintf(label, sizeof(label), " >Slot %d< ", s + 1);
+				} else {
+					snprintf(label, sizeof(label), "  Slot %d  ", s + 1);
+				}
+			} else {
+				snprintf(label, sizeof(label), "  >[ Single ]<  ");
 			}
+			print_drawer_slot_text(label, inner_w, s + 1 == active_sub,
+			                       cell->slots[s] != NULL, 1);
+			print_styled_wall("|");
+		}
+		print_styled_wall(" /");
+		break;
+	case 11:
+		print_styled_wall("|");
+		for (int s = 0; s < cell->sub_count; s++) {
+			const char *status = cell->slots[s] != NULL ? "[used]" : "[free]";
+			char label[24];
+			if (is_multi) {
+				snprintf(label, sizeof(label), "  %s  ", status);
+			} else {
+				snprintf(label, sizeof(label), "     %s     ", status);
+			}
+			print_drawer_slot_text(label, inner_w, s + 1 == active_sub,
+			                       cell->slots[s] != NULL, 0);
+			print_styled_wall("|");
+		}
+		print_styled_wall("/");
+		break;
+	case 12:
+		print_drawer_border(cell->sub_count, inner_w);
+		break;
+	case 13:
+		if (is_multi) {
+			print_styled_wall("            [========]");
+		} else {
+			print_styled_wall("     [======]");
 		}
 		break;
 	default:
 		break;
 	}
+}
+
+static void print_layer_slice_border(void)
+{
+	for (int l = 0; l < GRID_LAYERS; l++) {
+		printf("%s", (l == 0) ? "   +" : "      +");
+		for (int s = 0; s < MAX_SUBSECTIONS; s++) {
+			putchar('-');
+			if (s < MAX_SUBSECTIONS - 1) {
+				if (is_stdout_tty) {
+					printf("\x1b[2;33m+\x1b[0m");
+				} else {
+					putchar('+');
+				}
+			}
+		}
+		printf("+---+---+");
+	}
+	if (is_stdout_tty) {
+		printf("\x1b[K");
+	}
+	putchar('\n');
 }
 
 static void render_layer_slices(int hl_col, int hl_row, int hl_layer, int hl_sub)
@@ -1457,15 +1597,11 @@ static void render_layer_slices(int hl_col, int hl_row, int hl_layer, int hl_sub
 	}
 	putchar('\n');
 
-	printf("   +---+---+---+        +---+---+---+        +---+---+---+");
-	if (is_stdout_tty) {
-		printf("\x1b[K");
-	}
-	putchar('\n');
+	print_layer_slice_border();
 
 	for (int r = 0; r < GRID_ROWS; r++) {
 		for (int l = 0; l < GRID_LAYERS; l++) {
-			printf("%s%d|", (l == 0) ? " r" : "      r", r + 1);
+			printf("%s%d|", (l == 0) ? " r" : "    r", r + 1);
 			for (int c = 0; c < GRID_COLS; c++) {
 				print_cabinet_cell(c + 1, r + 1, l + 1, hl_col, hl_row, hl_layer, hl_sub);
 				putchar('|');
@@ -1477,13 +1613,15 @@ static void render_layer_slices(int hl_col, int hl_row, int hl_layer, int hl_sub
 		putchar('\n');
 	}
 
-	printf("   +---+---+---+        +---+---+---+        +---+---+---+");
+	print_layer_slice_border();
+
+	printf("    1 2 3  c2  c3        1 2 3  c2  c3        1 2 3  c2  c3");
 	if (is_stdout_tty) {
 		printf("\x1b[K");
 	}
 	putchar('\n');
 
-	printf("    c1  c2  c3           c1  c2  c3           c1  c2  c3");
+	printf("     c1                   c1                   c1");
 	if (is_stdout_tty) {
 		printf("\x1b[K");
 	}
