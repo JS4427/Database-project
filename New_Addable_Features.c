@@ -144,8 +144,9 @@ void read_database(void)
 
 int main(void) 
 {
-read_database();
+	read_database();
 
+	int running = 1;
 
 #if 0
 	while (running) {
