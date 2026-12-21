@@ -1,0 +1,6 @@
+Resistors,10K Resistor,150,Ohms,1,1,1,1,3
+Resistors,1K Resistor,100,Ohms,1,1,1,2,3
+Resistors,100 Resistor,75,Ohms,1,1,1,3,3
+Inductors,100uH Inductor,100,Henries,2,1,1,1,1
+Inductors,10uH Inductor,10,Henries,3,1,1,1,1
+Switches,Switch,20,In Stock,2,2,1,1,1
