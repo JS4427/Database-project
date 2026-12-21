@@ -3,6 +3,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -14,8 +15,9 @@
 
 #define DB_FILE "database.db"
 #define LINE_BUF_SIZE 256
-#define GRID_COLS 4
-#define GRID_ROWS 4
+#define GRID_COLS 3
+#define GRID_ROWS 3
+#define GRID_LAYERS 3
 #define MAX_SUBSECTIONS 3
 
 typedef struct component {
@@ -25,8 +27,9 @@ typedef struct component {
 	char *unit;
 	int grid_col;    /* 1..GRID_COLS, or 0 if unassigned */
 	int grid_row;    /* 1..GRID_ROWS, or 0 if unassigned */
+	int grid_layer;  /* 1..GRID_LAYERS (1=bottom..3=top), or 0 if unassigned */
 	int sub_section; /* 1..MAX_SUBSECTIONS, or 0 if unassigned */
-	int sub_total;   /* 1..MAX_SUBSECTIONS: sub-sections in this cell */
+	int sub_total;   /* MAX_SUBSECTIONS in col 1, 1 otherwise */
 } Component;
 
 typedef struct category {
@@ -44,10 +47,11 @@ typedef struct {
 static ComponentCategory *catalog = NULL;
 
 /*
- * 4x4 storage cabinet array indexed as storage_grid[row - 1][col - 1]
- * matching 1-based coordinates (col, row), e.g. (1,1), (2,1), (3,1).
+ * 3x3x3 storage matrix indexed as storage_grid[layer - 1][row - 1][col - 1]
+ * matching 1-based coordinates (col, row, layer). Only col == 1 bins along
+ * the three vertical layers have 3 sub-sections; columns 2..3 are single bins.
  */
-static StorageCell storage_grid[GRID_ROWS][GRID_COLS];
+static StorageCell storage_grid[GRID_LAYERS][GRID_ROWS][GRID_COLS];
 
 static char *copy_string(const char *s)
 {
@@ -133,6 +137,7 @@ static Component *add_component(ComponentCategory *cat, const char *name, int qu
 	new_comp->unit = copy_string(unit);
 	new_comp->grid_col = 0;
 	new_comp->grid_row = 0;
+	new_comp->grid_layer = 0;
 	new_comp->sub_section = 0;
 	new_comp->sub_total = 1;
 	new_comp->next = NULL;
@@ -170,9 +175,16 @@ static int str_contains_ci(const char *haystack, const char *needle)
 	return 0;
 }
 
-static int is_valid_grid_coord(int col, int row)
+static int cell_max_subsections(int col)
 {
-	return col >= 1 && col <= GRID_COLS && row >= 1 && row <= GRID_ROWS;
+	return (col == 1) ? MAX_SUBSECTIONS : 1;
+}
+
+static int is_valid_grid_coord(int col, int row, int layer)
+{
+	return col >= 1 && col <= GRID_COLS &&
+	       row >= 1 && row <= GRID_ROWS &&
+	       layer >= 1 && layer <= GRID_LAYERS;
 }
 
 static const ComponentCategory *find_category_of_component(const Component *target)
@@ -192,46 +204,38 @@ static const ComponentCategory *find_category_of_component(const Component *targ
 
 static void init_storage_grid_defaults(void)
 {
-	for (int r = 0; r < GRID_ROWS; r++) {
-		for (int c = 0; c < GRID_COLS; c++) {
-			storage_grid[r][c].sub_count = 1;
-			storage_grid[r][c].default_category = NULL;
-			for (int s = 0; s < MAX_SUBSECTIONS; s++) {
-				storage_grid[r][c].slots[s] = NULL;
+	for (int l = 0; l < GRID_LAYERS; l++) {
+		for (int r = 0; r < GRID_ROWS; r++) {
+			for (int c = 0; c < GRID_COLS; c++) {
+				storage_grid[l][r][c].sub_count = cell_max_subsections(c + 1);
+				storage_grid[l][r][c].default_category = NULL;
+				for (int s = 0; s < MAX_SUBSECTIONS; s++) {
+					storage_grid[l][r][c].slots[s] = NULL;
+				}
 			}
 		}
-	}
-
-	/*
-	 * Initial physical bin layout: elements (1,1), (2,1), and (3,1) are
-	 * classed as Resistors with 3 sub-sections for different resistor values.
-	 */
-	for (int c = 0; c < 3 && c < GRID_COLS; c++) {
-		storage_grid[0][c].sub_count = MAX_SUBSECTIONS;
-		storage_grid[0][c].default_category = "Resistors";
 	}
 }
 
 static int find_next_free_slot(const char *cat_name,
                                int *out_col,
                                int *out_row,
+                               int *out_layer,
                                int *out_sub,
                                int *out_sub_total)
 {
-	int prefer_resistor = str_contains_ci(cat_name, "resistor");
+	int prefer_multi = str_contains_ci(cat_name, "resistor");
 
-	/* Pass 1: if resistor, prefer the reserved (1,1)-(3,1) multi-section bins */
-	if (prefer_resistor) {
-		for (int r = 0; r < GRID_ROWS; r++) {
-			for (int c = 0; c < GRID_COLS; c++) {
-				StorageCell *cell = &storage_grid[r][c];
-				if (cell->default_category == NULL) {
-					continue;
-				}
+	/* Pass 1: if resistor, prefer the col-1 multi-section bins across the 3 layers */
+	if (prefer_multi) {
+		for (int l = 0; l < GRID_LAYERS; l++) {
+			for (int r = 0; r < GRID_ROWS; r++) {
+				StorageCell *cell = &storage_grid[l][r][0];
 				for (int s = 0; s < cell->sub_count; s++) {
 					if (cell->slots[s] == NULL) {
-						*out_col = c + 1;
+						*out_col = 1;
 						*out_row = r + 1;
+						*out_layer = l + 1;
 						*out_sub = s + 1;
 						*out_sub_total = cell->sub_count;
 						return 1;
@@ -241,21 +245,24 @@ static int find_next_free_slot(const char *cat_name,
 		}
 	}
 
-	/* Pass 2: normal free cells (skipping reserved resistor cells first) */
+	/* Pass 2: normal single bins (cols 2..3) first, then col-1 multi-section bins */
 	for (int pass = 0; pass < 2; pass++) {
-		for (int r = 0; r < GRID_ROWS; r++) {
-			for (int c = 0; c < GRID_COLS; c++) {
-				StorageCell *cell = &storage_grid[r][c];
-				if (pass == 0 && cell->default_category != NULL) {
-					continue;
-				}
-				for (int s = 0; s < cell->sub_count; s++) {
-					if (cell->slots[s] == NULL) {
-						*out_col = c + 1;
-						*out_row = r + 1;
-						*out_sub = s + 1;
-						*out_sub_total = cell->sub_count;
-						return 1;
+		for (int l = 0; l < GRID_LAYERS; l++) {
+			for (int r = 0; r < GRID_ROWS; r++) {
+				for (int c = 0; c < GRID_COLS; c++) {
+					StorageCell *cell = &storage_grid[l][r][c];
+					if (pass == 0 && cell->sub_count > 1) {
+						continue;
+					}
+					for (int s = 0; s < cell->sub_count; s++) {
+						if (cell->slots[s] == NULL) {
+							*out_col = c + 1;
+							*out_row = r + 1;
+							*out_layer = l + 1;
+							*out_sub = s + 1;
+							*out_sub_total = cell->sub_count;
+							return 1;
+						}
 					}
 				}
 			}
@@ -269,72 +276,52 @@ static void rebuild_storage_grid(void)
 {
 	init_storage_grid_defaults();
 
-	int req_sub_count[GRID_ROWS][GRID_COLS];
-	memset(req_sub_count, 0, sizeof(req_sub_count));
-
-	/* Pass 1: place components that already have valid grid coordinates */
+	/* Pass 1: place components that already have valid 3x3x3 coordinates */
 	for (ComponentCategory *cat = catalog; cat != NULL; cat = cat->next) {
 		for (Component *comp = cat->components; comp != NULL; comp = comp->next) {
-			if (!is_valid_grid_coord(comp->grid_col, comp->grid_row)) {
+			if (!is_valid_grid_coord(comp->grid_col, comp->grid_row, comp->grid_layer)) {
 				continue;
 			}
 
+			int l = comp->grid_layer - 1;
 			int r = comp->grid_row - 1;
 			int c = comp->grid_col - 1;
+			int max_subs = storage_grid[l][r][c].sub_count;
+
 			int sub = comp->sub_section;
-			if (sub < 1 || sub > MAX_SUBSECTIONS) {
+			if (sub < 1 || sub > max_subs) {
 				sub = 1;
 			}
 
-			int total = comp->sub_total;
-			if (total < 1 || total > MAX_SUBSECTIONS) {
-				total = storage_grid[r][c].sub_count;
-			}
-			if (sub > total) {
-				total = sub;
-			}
-			if (total > req_sub_count[r][c]) {
-				req_sub_count[r][c] = total;
-			}
-
-			if (storage_grid[r][c].slots[sub - 1] == NULL) {
-				storage_grid[r][c].slots[sub - 1] = comp;
+			if (storage_grid[l][r][c].slots[sub - 1] == NULL) {
+				storage_grid[l][r][c].slots[sub - 1] = comp;
 				comp->sub_section = sub;
+				comp->sub_total = max_subs;
 			} else {
-				/* Duplicate slot in file: defer to Pass 2 auto-placement */
+				/* Duplicate or invalid slot in file: defer to Pass 2 auto-placement */
 				comp->grid_col = 0;
 				comp->grid_row = 0;
+				comp->grid_layer = 0;
 				comp->sub_section = 0;
+				comp->sub_total = 1;
 			}
 		}
 	}
 
-	for (int r = 0; r < GRID_ROWS; r++) {
-		for (int c = 0; c < GRID_COLS; c++) {
-			if (req_sub_count[r][c] > 0) {
-				storage_grid[r][c].sub_count = req_sub_count[r][c];
-			}
-			for (int s = 0; s < storage_grid[r][c].sub_count; s++) {
-				if (storage_grid[r][c].slots[s] != NULL) {
-					storage_grid[r][c].slots[s]->sub_total = storage_grid[r][c].sub_count;
-				}
-			}
-		}
-	}
-
-	/* Pass 2: assign legacy/unplaced components to available grid slots */
+	/* Pass 2: assign legacy/unplaced components to available 3x3x3 slots */
 	for (ComponentCategory *cat = catalog; cat != NULL; cat = cat->next) {
 		for (Component *comp = cat->components; comp != NULL; comp = comp->next) {
-			if (is_valid_grid_coord(comp->grid_col, comp->grid_row)) {
+			if (is_valid_grid_coord(comp->grid_col, comp->grid_row, comp->grid_layer)) {
 				continue;
 			}
-			int col = 0, row = 0, sub = 0, sub_total = 1;
-			if (find_next_free_slot(cat->category_name, &col, &row, &sub, &sub_total)) {
+			int col = 0, row = 0, layer = 0, sub = 0, sub_total = 1;
+			if (find_next_free_slot(cat->category_name, &col, &row, &layer, &sub, &sub_total)) {
 				comp->grid_col = col;
 				comp->grid_row = row;
+				comp->grid_layer = layer;
 				comp->sub_section = sub;
 				comp->sub_total = sub_total;
-				storage_grid[row - 1][col - 1].slots[sub - 1] = comp;
+				storage_grid[layer - 1][row - 1][col - 1].slots[sub - 1] = comp;
 			}
 		}
 	}
@@ -386,9 +373,10 @@ static void save_database(void)
 
 	for (ComponentCategory *cc = catalog; cc != NULL; cc = cc->next) {
 		for (Component *cm = cc->components; cm != NULL; cm = cm->next) {
-			fprintf(f, "%s,%s,%d,%s,%d,%d,%d,%d\n",
+			fprintf(f, "%s,%s,%d,%s,%d,%d,%d,%d,%d\n",
 			        cc->category_name, cm->name, cm->quantity, cm->unit,
-			        cm->grid_col, cm->grid_row, cm->sub_section, cm->sub_total);
+			        cm->grid_col, cm->grid_row, cm->grid_layer,
+			        cm->sub_section, cm->sub_total);
 		}
 	}
 
@@ -442,36 +430,47 @@ static void read_database(void)
 		*ptr = '\0';
 
 		char *unit = ptr + 1;
-		int col = 0, row = 0, sub = 0, sub_total = 1;
+		int col = 0, row = 0, layer = 0, sub = 0, sub_total = 1;
 		char *extra = strchr(unit, ',');
 		if (extra != NULL) {
 			*extra = '\0';
-			char *col_str = extra + 1;
-			char *p2 = strchr(col_str, ',');
+			char *f1 = extra + 1;
+			char *p2 = strchr(f1, ',');
 			if (p2 != NULL) {
 				*p2 = '\0';
-				char *row_str = p2 + 1;
-				char *p3 = strchr(row_str, ',');
+				char *f2 = p2 + 1;
+				char *p3 = strchr(f2, ',');
 				if (p3 != NULL) {
 					*p3 = '\0';
-					char *sub_str = p3 + 1;
-					char *p4 = strchr(sub_str, ',');
+					char *f3 = p3 + 1;
+					char *p4 = strchr(f3, ',');
 					if (p4 != NULL) {
 						*p4 = '\0';
-						parse_int_field(p4 + 1, &sub_total);
-					}
-					if (parse_int_field(col_str, &col) &&
-					    parse_int_field(row_str, &row) &&
-					    parse_int_field(sub_str, &sub)) {
-						if (!is_valid_grid_coord(col, row)) {
-							col = 0;
-							row = 0;
-							sub = 0;
+						char *f4 = p4 + 1;
+						char *p5 = strchr(f4, ',');
+						if (p5 != NULL) {
+							/* 9-field format: col,row,layer,sub,sub_total */
+							*p5 = '\0';
+							parse_int_field(p5 + 1, &sub_total);
+							if (!parse_int_field(f1, &col) ||
+							    !parse_int_field(f2, &row) ||
+							    !parse_int_field(f3, &layer) ||
+							    !parse_int_field(f4, &sub) ||
+							    !is_valid_grid_coord(col, row, layer)) {
+								col = row = layer = sub = 0;
+							}
+						} else {
+							/* Legacy 8-field format: col,row,sub,sub_total */
+							parse_int_field(f4, &sub_total);
+							if (parse_int_field(f1, &col) &&
+							    parse_int_field(f2, &row) &&
+							    parse_int_field(f3, &sub) &&
+							    is_valid_grid_coord(col, row, 1)) {
+								layer = 1;
+							} else {
+								col = row = layer = sub = 0;
+							}
 						}
-					} else {
-						col = 0;
-						row = 0;
-						sub = 0;
 					}
 				}
 			}
@@ -490,8 +489,11 @@ static void read_database(void)
 		Component *comp = add_component(cat, cm_name, parsed_qty, unit);
 		comp->grid_col = col;
 		comp->grid_row = row;
+		comp->grid_layer = layer;
 		comp->sub_section = sub;
-		comp->sub_total = (sub_total >= 1 && sub_total <= MAX_SUBSECTIONS) ? sub_total : 1;
+		comp->sub_total = is_valid_grid_coord(col, row, layer)
+		                      ? cell_max_subsections(col)
+		                      : 1;
 	}
 
 	fclose(f);
@@ -510,6 +512,12 @@ typedef enum {
 	KEY_1,
 	KEY_2,
 	KEY_3,
+	KEY_LAYER_UP,
+	KEY_LAYER_DOWN,
+	KEY_SPIN_TOGGLE,
+	KEY_SPIN_LEFT,
+	KEY_SPIN_RIGHT,
+	KEY_SPIN_RESET,
 	KEY_EOF
 } InputKey;
 
@@ -519,6 +527,10 @@ typedef enum {
 	MENU_ACT_DOWN,
 	MENU_ACT_SELECT,
 	MENU_ACT_BACK,
+	MENU_ACT_SPIN_TOGGLE,
+	MENU_ACT_SPIN_LEFT,
+	MENU_ACT_SPIN_RIGHT,
+	MENU_ACT_SPIN_RESET,
 	MENU_ACT_EOF
 } MenuAction;
 
@@ -529,6 +541,10 @@ static int raw_mode_active = 0;
 
 static void terminal_restore(void)
 {
+	if (is_stdout_tty && raw_mode_active) {
+		printf("\x1b[?25h");
+		fflush(stdout);
+	}
 	if (is_stdin_tty && raw_mode_active) {
 		tcsetattr(STDIN_FILENO, TCSANOW, &orig_termios);
 		raw_mode_active = 0;
@@ -537,6 +553,10 @@ static void terminal_restore(void)
 
 static void terminal_signal_handler(int sig)
 {
+	if (is_stdout_tty && raw_mode_active) {
+		ssize_t unused = write(STDOUT_FILENO, "\x1b[?25h", 6);
+		(void)unused;
+	}
 	if (is_stdin_tty && raw_mode_active) {
 		tcsetattr(STDIN_FILENO, TCSANOW, &orig_termios);
 	}
@@ -579,6 +599,10 @@ static void terminal_set_raw_mode(void)
 
 	if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
 		raw_mode_active = 1;
+		if (is_stdout_tty) {
+			printf("\x1b[?25l");
+			fflush(stdout);
+		}
 	}
 }
 
@@ -588,6 +612,10 @@ static void terminal_set_canonical_mode(void)
 		return;
 	}
 
+	if (is_stdout_tty) {
+		printf("\x1b[?25h");
+		fflush(stdout);
+	}
 	if (tcsetattr(STDIN_FILENO, TCSANOW, &orig_termios) == 0) {
 		raw_mode_active = 0;
 	}
@@ -660,41 +688,56 @@ static int has_pending_input(int timeout_ms)
  * Reads a single button/key press in non-canonical mode (rising-edge trigger:
  * acts immediately on press without waiting for Enter).
  */
-static InputKey read_input_key(void)
+static int wait_for_input_key(int timeout_ms, InputKey *out_key)
 {
 	terminal_set_raw_mode();
 
+	if (timeout_ms >= 0 && !has_pending_input(timeout_ms)) {
+		if (out_key != NULL) {
+			*out_key = KEY_NONE;
+		}
+		return 0;
+	}
+
 	unsigned char c = 0;
 	if (!read_byte_blocking(&c)) {
-		return KEY_EOF;
+		*out_key = KEY_EOF;
+		return 1;
 	}
 
 	if (c == '\x1b') {
 		if (!has_pending_input(30)) {
-			return KEY_BACK;
+			*out_key = KEY_BACK;
+			return 1;
 		}
 
 		unsigned char c2 = 0;
 		if (!read_byte_blocking(&c2)) {
-			return KEY_EOF;
+			*out_key = KEY_EOF;
+			return 1;
 		}
 
 		if (c2 == '[' || c2 == 'O') {
 			if (!has_pending_input(30)) {
-				return KEY_NONE;
+				*out_key = KEY_NONE;
+				return 1;
 			}
 
 			unsigned char c3 = 0;
 			if (!read_byte_blocking(&c3)) {
-				return KEY_EOF;
+				*out_key = KEY_EOF;
+				return 1;
 			}
 
+			unsigned char first_num = 0;
 			if (c3 >= '0' && c3 <= '9') {
+				first_num = c3;
 				/* Drain extended CSI sequence (e.g. \x1b[1;5A or \x1b[5~) */
 				while (has_pending_input(10)) {
 					unsigned char ext = 0;
 					if (!read_byte_blocking(&ext)) {
-						return KEY_EOF;
+						*out_key = KEY_EOF;
+						return 1;
 					}
 					if ((ext >= 'A' && ext <= 'Z') ||
 					    (ext >= 'a' && ext <= 'z') || ext == '~') {
@@ -706,19 +749,36 @@ static InputKey read_input_key(void)
 
 			switch (c3) {
 			case 'A':
-				return KEY_UP;
+				*out_key = KEY_UP;
+				return 1;
 			case 'B':
-				return KEY_DOWN;
+				*out_key = KEY_DOWN;
+				return 1;
 			case 'C':
-				return KEY_RIGHT;
+				*out_key = KEY_RIGHT;
+				return 1;
 			case 'D':
-				return KEY_LEFT;
+				*out_key = KEY_LEFT;
+				return 1;
+			case '~':
+				if (first_num == '5') {
+					*out_key = KEY_LAYER_UP;
+					return 1;
+				}
+				if (first_num == '6') {
+					*out_key = KEY_LAYER_DOWN;
+					return 1;
+				}
+				*out_key = KEY_NONE;
+				return 1;
 			default:
-				return KEY_NONE;
+				*out_key = KEY_NONE;
+				return 1;
 			}
 		}
 
-		return KEY_NONE;
+		*out_key = KEY_NONE;
+		return 1;
 	}
 
 	switch (c) {
@@ -726,43 +786,84 @@ static InputKey read_input_key(void)
 	case 'W':
 	case 'k':
 	case 'K':
-		return KEY_UP;
+		*out_key = KEY_UP;
+		break;
 	case 's':
 	case 'S':
 	case 'j':
 	case 'J':
-		return KEY_DOWN;
+		*out_key = KEY_DOWN;
+		break;
 	case 'd':
 	case 'D':
-		return KEY_RIGHT;
+		*out_key = KEY_RIGHT;
+		break;
 	case 'a':
 	case 'A':
-		return KEY_LEFT;
+		*out_key = KEY_LEFT;
+		break;
 	case ' ':
 	case '\n':
 	case '\r':
-		return KEY_SELECT;
+		*out_key = KEY_SELECT;
+		break;
 	case 'q':
 	case 'Q':
 	case '\b':
 	case 127:
-		return KEY_BACK;
+		*out_key = KEY_BACK;
+		break;
 	case '\t':
-		return KEY_TAB;
+		*out_key = KEY_TAB;
+		break;
 	case '1':
-		return KEY_1;
+		*out_key = KEY_1;
+		break;
 	case '2':
-		return KEY_2;
+		*out_key = KEY_2;
+		break;
 	case '3':
-		return KEY_3;
+		*out_key = KEY_3;
+		break;
+	case 'e':
+	case 'E':
+	case '+':
+	case '=':
+		*out_key = KEY_LAYER_UP;
+		break;
+	case 'c':
+	case 'C':
+	case '-':
+	case '_':
+		*out_key = KEY_LAYER_DOWN;
+		break;
+	case 'p':
+	case 'P':
+		*out_key = KEY_SPIN_TOGGLE;
+		break;
+	case '[':
+	case ',':
+	case '<':
+		*out_key = KEY_SPIN_LEFT;
+		break;
+	case ']':
+	case '.':
+	case '>':
+		*out_key = KEY_SPIN_RIGHT;
+		break;
+	case '0':
+		*out_key = KEY_SPIN_RESET;
+		break;
 	default:
-		return KEY_NONE;
+		*out_key = KEY_NONE;
+		break;
 	}
+	return 1;
 }
 
-static MenuAction read_menu_action(void)
+static MenuAction key_to_menu_action(InputKey key)
 {
-	switch (read_input_key()) {
+	switch (key) {
 	case KEY_UP:
 		return MENU_ACT_UP;
 	case KEY_DOWN:
@@ -773,12 +874,33 @@ static MenuAction read_menu_action(void)
 	case KEY_LEFT:
 	case KEY_BACK:
 		return MENU_ACT_BACK;
+	case KEY_SPIN_TOGGLE:
+		return MENU_ACT_SPIN_TOGGLE;
+	case KEY_SPIN_LEFT:
+		return MENU_ACT_SPIN_LEFT;
+	case KEY_SPIN_RIGHT:
+		return MENU_ACT_SPIN_RIGHT;
+	case KEY_SPIN_RESET:
+		return MENU_ACT_SPIN_RESET;
 	case KEY_EOF:
 		return MENU_ACT_EOF;
 	case KEY_NONE:
 	default:
 		return MENU_ACT_NONE;
 	}
+}
+
+static int wait_for_menu_action(int timeout_ms, MenuAction *out_act)
+{
+	InputKey key = KEY_NONE;
+	if (!wait_for_input_key(timeout_ms, &key)) {
+		if (out_act != NULL) {
+			*out_act = MENU_ACT_NONE;
+		}
+		return 0;
+	}
+	*out_act = key_to_menu_action(key);
+	return 1;
 }
 
 static int read_line(const char *prompt, char *buf, size_t size)
@@ -890,10 +1012,318 @@ static int read_int_in_range_default(const char *prompt,
 	}
 }
 
-static void print_cabinet_cell(int col, int row, int hl_col, int hl_row, int hl_sub)
+#define VIEW_W 40
+#define VIEW_H 14
+#define VIEW_PI 3.14159265358979323846
+#define VIEW_DEFAULT_YAW 0.62
+#define VIEW_PITCH 0.42
+#define VIEW_YAW_STEP 0.18
+#define VIEW_AUTO_SPIN_STEP 0.08
+#define VIEW_SPIN_INTERVAL_MS 90
+
+enum {
+	STYLE_EMPTY = 0,
+	STYLE_EDGE = 1,
+	STYLE_EMPTY_NODE = 2,
+	STYLE_MULTI_EMPTY = 3,
+	STYLE_OCCUPIED = 4,
+	STYLE_TARGET = 5,
+	STYLE_AXIS = 6
+};
+
+static double view_yaw = VIEW_DEFAULT_YAW;
+static int spin_enabled = 1;
+
+static void normalize_view_yaw(void)
 {
-	const StorageCell *cell = &storage_grid[row - 1][col - 1];
-	int is_target = (col == hl_col && row == hl_row);
+	while (view_yaw >= 2.0 * VIEW_PI) {
+		view_yaw -= 2.0 * VIEW_PI;
+	}
+	while (view_yaw < 0.0) {
+		view_yaw += 2.0 * VIEW_PI;
+	}
+}
+
+static void handle_view_spin_key(InputKey key)
+{
+	switch (key) {
+	case KEY_SPIN_TOGGLE:
+		spin_enabled = !spin_enabled;
+		break;
+	case KEY_SPIN_LEFT:
+		spin_enabled = 0;
+		view_yaw -= VIEW_YAW_STEP;
+		normalize_view_yaw();
+		break;
+	case KEY_SPIN_RIGHT:
+		spin_enabled = 0;
+		view_yaw += VIEW_YAW_STEP;
+		normalize_view_yaw();
+		break;
+	case KEY_SPIN_RESET:
+		view_yaw = VIEW_DEFAULT_YAW;
+		break;
+	default:
+		break;
+	}
+}
+
+static const char *layer_label(int layer)
+{
+	switch (layer) {
+	case 1:
+		return "Bot";
+	case 2:
+		return "Mid";
+	case 3:
+		return "Top";
+	default:
+		return "?";
+	}
+}
+
+static void project_3d_point(double x, double y, double z,
+                             double cyaw, double syaw,
+                             double cpitch, double spitch,
+                             int *out_sx, int *out_sy, double *out_depth)
+{
+	double rx = x * cyaw + z * syaw;
+	double rz = -x * syaw + z * cyaw;
+	double ry = y * cpitch - rz * spitch;
+	double depth = y * spitch + rz * cpitch;
+
+	double persp = 3.1 / (4.1 + depth);
+	double sx = (VIEW_W - 1) * 0.5 + rx * persp * 11.4;
+	double sy = (VIEW_H - 1) * 0.5 - ry * persp * 5.2;
+
+	*out_sx = (int)llround(sx);
+	*out_sy = (int)llround(sy);
+	*out_depth = depth;
+}
+
+static void canvas_put(char chars[VIEW_H][VIEW_W],
+                       unsigned char styles[VIEW_H][VIEW_W],
+                       double zbuf[VIEW_H][VIEW_W],
+                       int x, int y, double depth, char ch, unsigned char style)
+{
+	if (x < 0 || x >= VIEW_W || y < 0 || y >= VIEW_H) {
+		return;
+	}
+	/* Higher priority styles always win ties or close depths for crisp nodes */
+	int existing_style = styles[y][x];
+	if (existing_style == STYLE_TARGET && style != STYLE_TARGET) {
+		return;
+	}
+	if (style == STYLE_TARGET || existing_style == STYLE_EMPTY ||
+	    (style > existing_style && style >= STYLE_EMPTY_NODE && existing_style == STYLE_EDGE) ||
+	    (style >= existing_style && depth < zbuf[y][x] + 1e-6) ||
+	    (depth < zbuf[y][x] - 0.15 && style >= existing_style)) {
+		chars[y][x] = ch;
+		styles[y][x] = style;
+		zbuf[y][x] = depth;
+	}
+}
+
+static void canvas_draw_line(char chars[VIEW_H][VIEW_W],
+                             unsigned char styles[VIEW_H][VIEW_W],
+                             double zbuf[VIEW_H][VIEW_W],
+                             int x0, int y0, double z0,
+                             int x1, int y1, double z1,
+                             unsigned char style)
+{
+	int dx = abs(x1 - x0);
+	int dy = abs(y1 - y0);
+	int sx = (x0 < x1) ? 1 : -1;
+	int sy = (y0 < y1) ? 1 : -1;
+	int err = dx - dy;
+	int steps = (dx > dy) ? dx : dy;
+
+	char ch = '.';
+	if (steps > 0) {
+		if (dy == 0 || dx > dy * 2) {
+			ch = '-';
+		} else if (dx == 0 || dy > dx * 2) {
+			ch = '|';
+		} else {
+			ch = ((x1 - x0) * (y1 - y0) > 0) ? '\\' : '/';
+		}
+	}
+
+	int step = 0;
+	while (1) {
+		double t = (steps > 0) ? ((double)step / (double)steps) : 0.0;
+		double z = z0 + (z1 - z0) * t;
+		canvas_put(chars, styles, zbuf, x0, y0, z + 0.05, ch, style);
+		if (x0 == x1 && y0 == y1) {
+			break;
+		}
+		int e2 = err * 2;
+		if (e2 > -dy) {
+			err -= dy;
+			x0 += sx;
+		}
+		if (e2 < dx) {
+			err += dx;
+			y0 += sy;
+		}
+		step++;
+	}
+}
+
+static void render_cube_canvas(char chars[VIEW_H][VIEW_W],
+                               unsigned char styles[VIEW_H][VIEW_W],
+                               int hl_col, int hl_row, int hl_layer, int hl_sub)
+{
+	double zbuf[VIEW_H][VIEW_W];
+	for (int y = 0; y < VIEW_H; y++) {
+		for (int x = 0; x < VIEW_W; x++) {
+			chars[y][x] = ' ';
+			styles[y][x] = STYLE_EMPTY;
+			zbuf[y][x] = 1e9;
+		}
+	}
+
+	double cyaw = cos(view_yaw);
+	double syaw = sin(view_yaw);
+	double cpitch = cos(VIEW_PITCH);
+	double spitch = sin(VIEW_PITCH);
+
+	static const double corners[8][3] = {
+		{ -1.0, -1.0, -1.0 },
+		{  1.0, -1.0, -1.0 },
+		{  1.0,  1.0, -1.0 },
+		{ -1.0,  1.0, -1.0 },
+		{ -1.0, -1.0,  1.0 },
+		{  1.0, -1.0,  1.0 },
+		{  1.0,  1.0,  1.0 },
+		{ -1.0,  1.0,  1.0 }
+	};
+	static const int edges[12][2] = {
+		{ 0, 1 }, { 1, 2 }, { 2, 3 }, { 3, 0 },
+		{ 4, 5 }, { 5, 6 }, { 6, 7 }, { 7, 4 },
+		{ 0, 4 }, { 1, 5 }, { 2, 6 }, { 3, 7 }
+	};
+
+	int c_sx[8], c_sy[8];
+	double c_z[8];
+	for (int i = 0; i < 8; i++) {
+		project_3d_point(corners[i][0], corners[i][1], corners[i][2],
+		                 cyaw, syaw, cpitch, spitch,
+		                 &c_sx[i], &c_sy[i], &c_z[i]);
+	}
+
+	for (int e = 0; e < 12; e++) {
+		int a = edges[e][0];
+		int b = edges[e][1];
+		canvas_draw_line(chars, styles, zbuf,
+		                 c_sx[a], c_sy[a], c_z[a],
+		                 c_sx[b], c_sy[b], c_z[b], STYLE_EDGE);
+	}
+	for (int i = 0; i < 8; i++) {
+		canvas_put(chars, styles, zbuf, c_sx[i], c_sy[i], c_z[i] + 0.02, '+', STYLE_EDGE);
+	}
+
+	/* Plot the 3x3x3 storage bins */
+	static const double axis_pos[3] = { -0.66, 0.0, 0.66 };
+	for (int l = 0; l < GRID_LAYERS; l++) {
+		for (int r = 0; r < GRID_ROWS; r++) {
+			for (int c = 0; c < GRID_COLS; c++) {
+				int sx = 0, sy = 0;
+				double depth = 0.0;
+				project_3d_point(axis_pos[c], axis_pos[l], axis_pos[r],
+				                 cyaw, syaw, cpitch, spitch,
+				                 &sx, &sy, &depth);
+
+				const StorageCell *cell = &storage_grid[l][r][c];
+				int used = 0;
+				for (int s = 0; s < cell->sub_count; s++) {
+					if (cell->slots[s] != NULL) {
+						used++;
+					}
+				}
+
+				int is_target = (c + 1 == hl_col && r + 1 == hl_row && l + 1 == hl_layer);
+				if (is_target) {
+					char mid = '*';
+					if (cell->sub_count > 1 && hl_sub >= 1 && hl_sub <= cell->sub_count) {
+						mid = (char)('0' + hl_sub);
+					}
+					canvas_put(chars, styles, zbuf, sx - 1, sy, depth - 1.0, '[', STYLE_TARGET);
+					canvas_put(chars, styles, zbuf, sx, sy, depth - 1.0, mid, STYLE_TARGET);
+					canvas_put(chars, styles, zbuf, sx + 1, sy, depth - 1.0, ']', STYLE_TARGET);
+				} else if (used > 0) {
+					char ch = (cell->sub_count > 1) ? (char)('0' + used) : 'o';
+					canvas_put(chars, styles, zbuf, sx, sy, depth, ch, STYLE_OCCUPIED);
+				} else if (cell->sub_count > 1) {
+					canvas_put(chars, styles, zbuf, sx, sy, depth, ':', STYLE_MULTI_EMPTY);
+				} else {
+					canvas_put(chars, styles, zbuf, sx, sy, depth, '.', STYLE_EMPTY_NODE);
+				}
+			}
+		}
+	}
+
+	/* Compact orientation tag for column 1 (multi-section column) */
+	int lbl_x = 0, lbl_y = 0;
+	double lbl_z = 0.0;
+	project_3d_point(-1.08, 0.0, -0.78, cyaw, syaw, cpitch, spitch, &lbl_x, &lbl_y, &lbl_z);
+	canvas_put(chars, styles, zbuf, lbl_x, lbl_y, lbl_z - 0.5, 'c', STYLE_AXIS);
+	canvas_put(chars, styles, zbuf, lbl_x + 1, lbl_y, lbl_z - 0.5, '1', STYLE_AXIS);
+}
+
+static void print_styled_canvas_row(const char chars[VIEW_H][VIEW_W],
+                                    const unsigned char styles[VIEW_H][VIEW_W],
+                                    int y)
+{
+	if (!is_stdout_tty) {
+		for (int x = 0; x < VIEW_W; x++) {
+			putchar(chars[y][x]);
+		}
+		return;
+	}
+
+	int cur_style = -1;
+	for (int x = 0; x < VIEW_W; x++) {
+		int st = styles[y][x];
+		if (st != cur_style) {
+			switch (st) {
+			case STYLE_EDGE:
+				printf("\x1b[2m");
+				break;
+			case STYLE_EMPTY_NODE:
+				printf("\x1b[2;37m");
+				break;
+			case STYLE_MULTI_EMPTY:
+				printf("\x1b[33m");
+				break;
+			case STYLE_OCCUPIED:
+				printf("\x1b[1;36m");
+				break;
+			case STYLE_TARGET:
+				printf("\x1b[1;30;43m");
+				break;
+			case STYLE_AXIS:
+				printf("\x1b[1;35m");
+				break;
+			case STYLE_EMPTY:
+			default:
+				printf("\x1b[0m");
+				break;
+			}
+			cur_style = st;
+		}
+		putchar(chars[y][x]);
+	}
+	if (cur_style != STYLE_EMPTY) {
+		printf("\x1b[0m");
+	}
+}
+
+static void print_cabinet_cell(int col, int row, int layer,
+                               int hl_col, int hl_row, int hl_layer, int hl_sub)
+{
+	const StorageCell *cell = &storage_grid[layer - 1][row - 1][col - 1];
+	int is_target = (col == hl_col && row == hl_row && layer == hl_layer);
 
 	int used = 0;
 	for (int s = 0; s < cell->sub_count; s++) {
@@ -915,51 +1345,35 @@ static void print_cabinet_cell(int col, int row, int hl_col, int hl_row, int hl_
 	char text[32];
 	if (is_target) {
 		if (sub_total > 1 && hl_sub >= 1 && hl_sub <= sub_total) {
-			snprintf(text, sizeof(text), "*%d/%d*", hl_sub, sub_total);
-		} else if (sub_total > 1) {
-			snprintf(text, sizeof(text), "*R:%d*", sub_total);
+			snprintf(text, sizeof(text), "*%d*", hl_sub);
 		} else {
-			snprintf(text, sizeof(text), " >*< ");
+			snprintf(text, sizeof(text), ">*<");
+		}
+	} else if (used > 0) {
+		if (sub_total > 1) {
+			snprintf(text, sizeof(text), "%d/%d", used, sub_total);
+		} else {
+			snprintf(text, sizeof(text), " o ");
 		}
 	} else if (sub_total > 1) {
-		char tag = 'S';
-		if (cell->default_category != NULL && cell->default_category[0] != '\0') {
-			tag = (char)toupper((unsigned char)cell->default_category[0]);
-		} else {
-			for (int s = 0; s < sub_total; s++) {
-				if (cell->slots[s] != NULL) {
-					const ComponentCategory *cat = find_category_of_component(cell->slots[s]);
-					if (cat != NULL && cat->category_name[0] != '\0') {
-						tag = (char)toupper((unsigned char)cat->category_name[0]);
-					}
-					break;
-				}
-			}
-		}
-		snprintf(text, sizeof(text), " %c%d/%d", tag, used, sub_total);
-	} else if (used > 0 && cell->slots[0] != NULL) {
-		const char *nm = cell->slots[0]->name;
-		while (*nm == ' ') {
-			nm++;
-		}
-		snprintf(text, sizeof(text), " %-3.3s ", nm);
+		snprintf(text, sizeof(text), " : ");
 	} else {
-		snprintf(text, sizeof(text), "  .  ");
+		snprintf(text, sizeof(text), " . ");
 	}
 
 	if (!is_stdout_tty) {
-		printf("%-5.5s", text);
+		printf("%-3.3s", text);
 		return;
 	}
 
 	if (is_target) {
-		printf("\x1b[1;30;43m%-5.5s\x1b[0m", text);
+		printf("\x1b[1;30;43m%-3.3s\x1b[0m", text);
 	} else if (used > 0) {
-		printf("\x1b[36m%-5.5s\x1b[0m", text);
-	} else if (sub_total > 1) {
-		printf("\x1b[33m%-5.5s\x1b[0m", text);
+		printf("\x1b[1;36m%-3.3s\x1b[0m", text);
+	} else if (cell->sub_count > 1) {
+		printf("\x1b[33m%-3.3s\x1b[0m", text);
 	} else {
-		printf("\x1b[2m%-5.5s\x1b[0m", text);
+		printf("\x1b[2m%-3.3s\x1b[0m", text);
 	}
 }
 
@@ -971,46 +1385,92 @@ static void print_drawer_border(int sub_count)
 	}
 }
 
+static void count_storage_usage(int *out_bins_used, int *out_slots_used, int *out_slots_total)
+{
+	int bins_used = 0;
+	int slots_used = 0;
+	int slots_total = 0;
+
+	for (int l = 0; l < GRID_LAYERS; l++) {
+		for (int r = 0; r < GRID_ROWS; r++) {
+			for (int c = 0; c < GRID_COLS; c++) {
+				const StorageCell *cell = &storage_grid[l][r][c];
+				int used = 0;
+				slots_total += cell->sub_count;
+				for (int s = 0; s < cell->sub_count; s++) {
+					if (cell->slots[s] != NULL) {
+						used++;
+					}
+				}
+				slots_used += used;
+				if (used > 0) {
+					bins_used++;
+				}
+			}
+		}
+	}
+
+	*out_bins_used = bins_used;
+	*out_slots_used = slots_used;
+	*out_slots_total = slots_total;
+}
+
 static void print_right_panel_line(int line_idx,
                                    int hl_col,
                                    int hl_row,
+                                   int hl_layer,
                                    int hl_sub,
                                    const Component *hl_comp)
 {
-	int has_cell = is_valid_grid_coord(hl_col, hl_row);
+	int has_cell = is_valid_grid_coord(hl_col, hl_row, hl_layer);
+	int yaw_deg = (int)llround(view_yaw * 180.0 / VIEW_PI) % 360;
+	if (yaw_deg < 0) {
+		yaw_deg += 360;
+	}
+
 	if (!has_cell) {
+		int bins_used = 0, slots_used = 0, slots_total = 0;
+		count_storage_usage(&bins_used, &slots_used, &slots_total);
 		switch (line_idx) {
 		case 0:
 			if (hl_comp != NULL) {
-				printf("Location: Unassigned (not placed on 3D grid)");
+				printf("Location: Unassigned");
 			} else {
-				printf("3D Storage Cabinet Overview (%dx%d)", GRID_COLS, GRID_ROWS);
+				printf("3D Matrix (%dx%dx%d)  Yaw:%3d deg [%s]",
+				       GRID_COLS, GRID_ROWS, GRID_LAYERS, yaw_deg,
+				       (is_stdout_tty && is_stdin_tty && spin_enabled) ? "SPIN" : "HOLD");
 			}
 			break;
 		case 1:
 			if (hl_comp != NULL) {
-				printf("Item:     %.24s (%d %s)", hl_comp->name, hl_comp->quantity, hl_comp->unit);
+				printf("Item:     %.20s (%d %s)", hl_comp->name, hl_comp->quantity, hl_comp->unit);
 			} else {
-				printf("Bins (1,1)-(3,1): Resistors (3 sub-sections)");
+				printf("Used: %d/27 bins (%d/%d slots)", bins_used, slots_used, slots_total);
 			}
 			break;
 		case 2:
-			printf("Highlight a component to see its 3D bin.");
+			printf("Col 1 (L1-L3): 3 sub-sections/bin");
 			break;
-		case 4:
-			printf("Legend:");
+		case 3:
+			printf("Cols 2-3:      1 single bin each");
 			break;
 		case 5:
-			printf("  >*< / *s/n* : Selected target location");
+			printf("Legend:");
 			break;
 		case 6:
-			printf("  R2/3        : Resistor bin (used/subs)");
+			printf("  [*]/[*]  : Target bin (sub #)");
 			break;
 		case 7:
-			printf("  Name        : Occupied single bin");
+			printf("  1-3 / o  : Occupied bin");
 			break;
 		case 8:
-			printf("  .           : Empty bin");
+			printf("  :        : Empty col-1 (3 subs)");
+			break;
+		case 9:
+			printf("  .        : Empty single bin");
+			break;
+		case 11:
+			printf("Rotate: [P] Spin  [[/]] Step  [0] Reset");
 			break;
 		default:
 			break;
@@ -1018,11 +1478,11 @@ static void print_right_panel_line(int line_idx,
 		return;
 	}
 
-	const StorageCell *cell = &storage_grid[hl_row - 1][hl_col - 1];
+	const StorageCell *cell = &storage_grid[hl_layer - 1][hl_row - 1][hl_col - 1];
 	int active_sub = (hl_sub >= 1 && hl_sub <= cell->sub_count) ? hl_sub : 1;
 	const Component *shown_comp = cell->slots[active_sub - 1];
 	if (hl_comp != NULL && hl_comp->grid_col == hl_col && hl_comp->grid_row == hl_row &&
-	    hl_comp->sub_section == active_sub) {
+	    hl_comp->grid_layer == hl_layer && hl_comp->sub_section == active_sub) {
 		shown_comp = hl_comp;
 	}
 	const ComponentCategory *shown_cat = find_category_of_component(shown_comp);
@@ -1030,33 +1490,31 @@ static void print_right_panel_line(int line_idx,
 	switch (line_idx) {
 	case 0:
 		if (cell->sub_count > 1) {
-			printf("Location: Col %d, Row %d  [Sub %d/%d]",
-			       hl_col, hl_row, active_sub, cell->sub_count);
+			printf("Bin (%d,%d,L%d %s)  [Sub %d/%d]",
+			       hl_col, hl_row, hl_layer, layer_label(hl_layer),
+			       active_sub, cell->sub_count);
 		} else {
-			printf("Location: Col %d, Row %d  [Single Bin]", hl_col, hl_row);
+			printf("Bin (%d,%d,L%d %s)  [Single Bin]",
+			       hl_col, hl_row, hl_layer, layer_label(hl_layer));
 		}
 		break;
 	case 1: {
-		const char *cls = "General";
-		if (shown_cat != NULL) {
-			cls = shown_cat->category_name;
-		} else if (cell->default_category != NULL) {
-			cls = cell->default_category;
-		}
-		printf("Class:    %.34s", cls);
+		const char *cls = (shown_cat != NULL) ? shown_cat->category_name : "Empty";
+		printf("Class: %.22s  Yaw:%3d", cls, yaw_deg);
 		break;
 	}
 	case 2:
 		if (shown_comp != NULL) {
-			printf("Item:     %.24s (%d %s)",
+			printf("Item:  %.18s (%d %s)",
 			       shown_comp->name, shown_comp->quantity, shown_comp->unit);
 		} else {
-			printf("Item:     (Empty sub-section)");
+			printf("Item:  (Empty slot)");
 		}
 		break;
 	case 4:
-		printf("3D Drawer (%d,%d) [%d sub-section%s]:",
-		       hl_col, hl_row, cell->sub_count, cell->sub_count == 1 ? "" : "s");
+		printf("Drawer (%d,%d,L%d) [%d sub%s]:",
+		       hl_col, hl_row, hl_layer, cell->sub_count,
+		       cell->sub_count == 1 ? "" : "s");
 		break;
 	case 5:
 		printf("   ");
@@ -1109,15 +1567,17 @@ static void print_right_panel_line(int line_idx,
 		if (cell->sub_count > 1) {
 			for (int s = 0; s < cell->sub_count; s++) {
 				const char *nm = cell->slots[s] != NULL ? cell->slots[s]->name : "---";
-				printf("%s%d:%.8s", s == 0 ? "" : "  ", s + 1, nm);
+				printf("%s%d:%.7s", s == 0 ? "" : " ", s + 1, nm);
 			}
 		} else {
-			printf("Legend: >*<=Target  R#=Resistors  .=Empty");
+			printf("[P] %s  [[/]] Rot  [0] Reset",
+			       (is_stdout_tty && is_stdin_tty && spin_enabled) ? "Pause" : "Spin");
 		}
 		break;
 	case 11:
 		if (cell->sub_count > 1) {
-			printf("Legend: *s/n*=Target  R#=Resistors  .=Empty");
+			printf("[P] %s  [[/]] Rot  [0] Reset",
+			       (is_stdout_tty && is_stdin_tty && spin_enabled) ? "Pause" : "Spin");
 		}
 		break;
 	default:
@@ -1125,59 +1585,85 @@ static void print_right_panel_line(int line_idx,
 	}
 }
 
-static void render_3d_locator(int hl_col, int hl_row, int hl_sub, const Component *hl_comp)
+static void render_layer_slices(int hl_col, int hl_row, int hl_layer, int hl_sub)
+{
+	printf("   L1 (Bottom)          L2 (Middle)          L3 (Top)");
+	if (is_stdout_tty) {
+		printf("\x1b[K");
+	}
+	putchar('\n');
+
+	printf("   +---+---+---+        +---+---+---+        +---+---+---+");
+	if (is_stdout_tty) {
+		printf("\x1b[K");
+	}
+	putchar('\n');
+
+	for (int r = 0; r < GRID_ROWS; r++) {
+		for (int l = 0; l < GRID_LAYERS; l++) {
+			printf("%s%d|", (l == 0) ? " r" : "      r", r + 1);
+			for (int c = 0; c < GRID_COLS; c++) {
+				print_cabinet_cell(c + 1, r + 1, l + 1, hl_col, hl_row, hl_layer, hl_sub);
+				putchar('|');
+			}
+		}
+		if (is_stdout_tty) {
+			printf("\x1b[K");
+		}
+		putchar('\n');
+	}
+
+	printf("   +---+---+---+        +---+---+---+        +---+---+---+");
+	if (is_stdout_tty) {
+		printf("\x1b[K");
+	}
+	putchar('\n');
+
+	printf("    c1  c2  c3           c1  c2  c3           c1  c2  c3");
+	if (is_stdout_tty) {
+		printf("\x1b[K");
+	}
+	putchar('\n');
+}
+
+static void render_3d_locator(int hl_col, int hl_row, int hl_layer, int hl_sub,
+                              const Component *hl_comp)
 {
 	if (hl_comp != NULL) {
-		if (is_valid_grid_coord(hl_comp->grid_col, hl_comp->grid_row)) {
+		if (is_valid_grid_coord(hl_comp->grid_col, hl_comp->grid_row, hl_comp->grid_layer)) {
 			hl_col = hl_comp->grid_col;
 			hl_row = hl_comp->grid_row;
+			hl_layer = hl_comp->grid_layer;
 			hl_sub = hl_comp->sub_section;
 		} else {
 			hl_col = 0;
 			hl_row = 0;
+			hl_layer = 0;
 			hl_sub = 0;
 		}
 	}
 
-	printf("\n");
+	char chars[VIEW_H][VIEW_W];
+	unsigned char styles[VIEW_H][VIEW_W];
+	render_cube_canvas(chars, styles, hl_col, hl_row, hl_layer, hl_sub);
 
-	/* Line 0: top-back edge */
-	printf("    +-----+-----+-----+-----+    ");
-	print_right_panel_line(0, hl_col, hl_row, hl_sub, hl_comp);
-	putchar('\n');
-
-	/* Line 1: slanted top face */
-	printf("   /     /     /     /     /|    ");
-	print_right_panel_line(1, hl_col, hl_row, hl_sub, hl_comp);
-	putchar('\n');
-
-	/* Line 2: front-top edge */
-	printf("  +-----+-----+-----+-----+ |    ");
-	print_right_panel_line(2, hl_col, hl_row, hl_sub, hl_comp);
-	putchar('\n');
-
-	/* Lines 3..10: 4 rows of cells and dividers */
-	int panel_line = 3;
-	for (int r = 0; r < GRID_ROWS; r++) {
-		printf("%d |", r + 1);
-		for (int c = 0; c < GRID_COLS; c++) {
-			print_cabinet_cell(c + 1, r + 1, hl_col, hl_row, hl_sub);
-			putchar('|');
-		}
-		printf("%s    ", (r < GRID_ROWS - 1) ? "/|" : "/ ");
-		print_right_panel_line(panel_line++, hl_col, hl_row, hl_sub, hl_comp);
-		putchar('\n');
-
-		printf("  +-----+-----+-----+-----+ %s    ",
-		       (r < GRID_ROWS - 1) ? "|" : " ");
-		print_right_panel_line(panel_line++, hl_col, hl_row, hl_sub, hl_comp);
+	if (is_stdout_tty) {
+		printf("\x1b[K\n");
+	} else {
 		putchar('\n');
 	}
 
-	/* Line 11: column labels */
-	printf("    c1    c2    c3    c4         ");
-	print_right_panel_line(panel_line, hl_col, hl_row, hl_sub, hl_comp);
-	putchar('\n');
+	for (int y = 0; y < VIEW_H; y++) {
+		print_styled_canvas_row(chars, styles, y);
+		printf("  ");
+		print_right_panel_line(y, hl_col, hl_row, hl_layer, hl_sub, hl_comp);
+		if (is_stdout_tty) {
+			printf("\x1b[K");
+		}
+		putchar('\n');
+	}
+
+	render_layer_slices(hl_col, hl_row, hl_layer, hl_sub);
 }
 
 typedef void (*MenuPreviewFn)(int cursor, void *user_data);
@@ -1206,29 +1692,36 @@ static int run_menu_with_preview(const char *title,
 		*cursor = 0;
 	}
 
+	int first_draw = 1;
 	while (1) {
 		if (is_stdout_tty) {
-			printf("\x1b[2J\x1b[H");
+			if (first_draw) {
+				printf("\x1b[2J\x1b[H");
+				first_draw = 0;
+			} else {
+				printf("\x1b[H");
+			}
 		} else {
 			printf("\n");
 		}
 
-		printf("========================================\n");
-		printf("  %s\n", title);
-		printf("========================================\n");
+		const char *eol = is_stdout_tty ? "\x1b[K\n" : "\n";
+		printf("========================================%s", eol);
+		printf("  %s%s", title, eol);
+		printf("========================================%s", eol);
 		if (subtitle != NULL && subtitle[0] != '\0') {
-			printf("%s\n", subtitle);
+			printf("%s%s", subtitle, eol);
 		}
 
 		for (int i = 0; i < item_count; i++) {
 			if (i == *cursor) {
 				if (is_stdout_tty) {
-					printf("  \x1b[1;36m>\x1b[0m \x1b[7m %s \x1b[0m\n", items[i]);
+					printf("  \x1b[1;36m>\x1b[0m \x1b[7m %s \x1b[0m%s", items[i], eol);
 				} else {
 					printf("  > %s\n", items[i]);
 				}
 			} else {
-				printf("    %s\n", items[i]);
+				printf("    %s%s", items[i], eol);
 			}
 		}
 
@@ -1237,13 +1730,28 @@ static int run_menu_with_preview(const char *title,
 		}
 
 		if (status_msg != NULL && status_msg[0] != '\0') {
-			printf("\n  [Status] %s\n", status_msg);
+			printf("%s  [Status] %s%s", eol, status_msg, eol);
 		}
 
-		printf("\nControls: [Up/Down or W/S] Move  [Space/Right/D/Enter] Select  [Esc/Left/A/Q] Back\n");
+		if (preview_fn != NULL) {
+			printf("%sControls: [W/S or Arrows] Move  [Enter/D] Select  [Q/A] Back  [P] Spin  [[/]] Rot  [0] Reset%s", eol, eol);
+		} else {
+			printf("%sControls: [Up/Down or W/S] Move  [Space/Right/D/Enter] Select  [Esc/Left/A/Q] Back%s", eol, eol);
+		}
+		if (is_stdout_tty) {
+			printf("\x1b[J");
+		}
 		fflush(stdout);
 
-		MenuAction act = read_menu_action();
+		int timeout_ms = (preview_fn != NULL && is_stdout_tty && is_stdin_tty && spin_enabled)
+		                     ? VIEW_SPIN_INTERVAL_MS
+		                     : -1;
+		MenuAction act = MENU_ACT_NONE;
+		if (!wait_for_menu_action(timeout_ms, &act)) {
+			view_yaw += VIEW_AUTO_SPIN_STEP;
+			normalize_view_yaw();
+			continue;
+		}
 		if (act == MENU_ACT_EOF) {
 			return -2;
 		}
@@ -1263,6 +1771,26 @@ static int run_menu_with_preview(const char *title,
 			return *cursor;
 		case MENU_ACT_BACK:
 			return -1;
+		case MENU_ACT_SPIN_TOGGLE:
+			if (preview_fn != NULL) {
+				handle_view_spin_key(KEY_SPIN_TOGGLE);
+			}
+			break;
+		case MENU_ACT_SPIN_LEFT:
+			if (preview_fn != NULL) {
+				handle_view_spin_key(KEY_SPIN_LEFT);
+			}
+			break;
+		case MENU_ACT_SPIN_RIGHT:
+			if (preview_fn != NULL) {
+				handle_view_spin_key(KEY_SPIN_RIGHT);
+			}
+			break;
+		case MENU_ACT_SPIN_RESET:
+			if (preview_fn != NULL) {
+				handle_view_spin_key(KEY_SPIN_RESET);
+			}
+			break;
 		case MENU_ACT_NONE:
 		default:
 			break;
@@ -1303,13 +1831,15 @@ static char *format_component_menu_label(const ComponentCategory *cat,
                                          const Component *c,
                                          int include_category)
 {
-	char loc_buf[32];
-	if (is_valid_grid_coord(c->grid_col, c->grid_row)) {
+	char loc_buf[40];
+	if (is_valid_grid_coord(c->grid_col, c->grid_row, c->grid_layer)) {
 		if (c->sub_total > 1) {
-			snprintf(loc_buf, sizeof(loc_buf), "[%d,%d S%d/%d]",
-			         c->grid_col, c->grid_row, c->sub_section, c->sub_total);
+			snprintf(loc_buf, sizeof(loc_buf), "[%d,%d,L%d S%d/%d]",
+			         c->grid_col, c->grid_row, c->grid_layer,
+			         c->sub_section, c->sub_total);
 		} else {
-			snprintf(loc_buf, sizeof(loc_buf), "[%d,%d]", c->grid_col, c->grid_row);
+			snprintf(loc_buf, sizeof(loc_buf), "[%d,%d,L%d]",
+			         c->grid_col, c->grid_row, c->grid_layer);
 		}
 	} else {
 		snprintf(loc_buf, sizeof(loc_buf), "[Unassigned]");
@@ -1326,21 +1856,21 @@ static void preview_main_overview(int cursor, void *user_data)
 {
 	(void)cursor;
 	(void)user_data;
-	render_3d_locator(0, 0, 0, NULL);
+	render_3d_locator(0, 0, 0, 0, NULL);
 }
 
 static void preview_category_component(int cursor, void *user_data)
 {
 	ComponentCategory *cat = (ComponentCategory *)user_data;
 	Component *comp = get_component_by_index(cat, cursor);
-	render_3d_locator(0, 0, 0, comp);
+	render_3d_locator(0, 0, 0, 0, comp);
 }
 
 static void preview_single_component(int cursor, void *user_data)
 {
 	(void)cursor;
 	const Component *comp = (const Component *)user_data;
-	render_3d_locator(0, 0, 0, comp);
+	render_3d_locator(0, 0, 0, 0, comp);
 }
 
 static int prompt_assign_component_location(Component *comp,
@@ -1351,23 +1881,29 @@ static int prompt_assign_component_location(Component *comp,
 	terminal_set_canonical_mode();
 
 	while (1) {
-		render_3d_locator(comp->grid_col, comp->grid_row, comp->sub_section,
-		                  is_valid_grid_coord(comp->grid_col, comp->grid_row) ? comp : NULL);
+		int valid_existing = is_valid_grid_coord(comp->grid_col, comp->grid_row, comp->grid_layer);
+		render_3d_locator(comp->grid_col, comp->grid_row, comp->grid_layer, comp->sub_section,
+		                  valid_existing ? comp : NULL);
 
-		int def_col = 1, def_row = 1, def_sub = 1, def_total = 1;
-		if (is_valid_grid_coord(comp->grid_col, comp->grid_row)) {
+		int def_col = 1, def_row = 1, def_layer = 1, def_sub = 1, def_total = 1;
+		if (valid_existing) {
 			def_col = comp->grid_col;
 			def_row = comp->grid_row;
+			def_layer = comp->grid_layer;
 			def_sub = comp->sub_section >= 1 ? comp->sub_section : 1;
-			def_total = storage_grid[def_row - 1][def_col - 1].sub_count;
-		} else if (!find_next_free_slot(cat->category_name, &def_col, &def_row, &def_sub, &def_total)) {
+			def_total = storage_grid[def_layer - 1][def_row - 1][def_col - 1].sub_count;
+		} else if (!find_next_free_slot(cat->category_name, &def_col, &def_row,
+		                                &def_layer, &def_sub, &def_total)) {
 			def_col = 1;
 			def_row = 1;
+			def_layer = 1;
 			def_sub = 1;
-			def_total = storage_grid[0][0].sub_count;
+			def_total = storage_grid[0][0][0].sub_count;
 		}
 
 		printf("\n--- Assign 3D Grid Location for '%s' ---\n", comp->name);
+		printf("(Note: Column 1 has %d sub-sections on all %d layers; Columns 2-%d are single bins.)\n",
+		       MAX_SUBSECTIONS, GRID_LAYERS, GRID_COLS);
 
 		char prompt[LINE_BUF_SIZE];
 		int col = def_col;
@@ -1382,32 +1918,20 @@ static int prompt_assign_component_location(Component *comp,
 			return 0;
 		}
 
-		StorageCell *cell = &storage_grid[row - 1][col - 1];
-		int min_sub_total = 1;
-		for (int s = 0; s < cell->sub_count; s++) {
-			if (cell->slots[s] != NULL && cell->slots[s] != comp) {
-				min_sub_total = s + 1;
-			}
-		}
-
-		int suggested_total = cell->sub_count;
-		if (suggested_total < min_sub_total) {
-			suggested_total = min_sub_total;
-		}
-
-		int sub_total = suggested_total;
-		snprintf(prompt, sizeof(prompt),
-		         "Sub-sections in (%d,%d) (%d-%d) [Enter=%d]: ",
-		         col, row, min_sub_total, MAX_SUBSECTIONS, suggested_total);
-		if (!read_int_in_range_default(prompt, suggested_total, min_sub_total,
-		                               MAX_SUBSECTIONS, &sub_total, eof)) {
+		int layer = def_layer;
+		snprintf(prompt, sizeof(prompt), "Grid Layer (1=Bot .. %d=Top) [Enter=%d]: ",
+		         GRID_LAYERS, def_layer);
+		if (!read_int_in_range_default(prompt, def_layer, 1, GRID_LAYERS, &layer, eof)) {
 			return 0;
 		}
+
+		StorageCell *cell = &storage_grid[layer - 1][row - 1][col - 1];
+		int sub_total = cell->sub_count;
 
 		int sub = 1;
 		if (sub_total > 1) {
 			int suggested_sub = 1;
-			if (comp->grid_col == col && comp->grid_row == row &&
+			if (comp->grid_col == col && comp->grid_row == row && comp->grid_layer == layer &&
 			    comp->sub_section >= 1 && comp->sub_section <= sub_total) {
 				suggested_sub = comp->sub_section;
 			} else {
@@ -1418,8 +1942,8 @@ static int prompt_assign_component_location(Component *comp,
 					}
 				}
 			}
-			snprintf(prompt, sizeof(prompt), "Sub-section slot (1-%d) [Enter=%d]: ",
-			         sub_total, suggested_sub);
+			snprintf(prompt, sizeof(prompt), "Sub-section slot in (%d,%d,L%d) (1-%d) [Enter=%d]: ",
+			         col, row, layer, sub_total, suggested_sub);
 			if (!read_int_in_range_default(prompt, suggested_sub, 1, sub_total, &sub, eof)) {
 				return 0;
 			}
@@ -1427,8 +1951,8 @@ static int prompt_assign_component_location(Component *comp,
 
 		Component *occupant = cell->slots[sub - 1];
 		if (occupant != NULL && occupant != comp) {
-			printf("Slot (%d,%d) sub %d is currently occupied by '%s'.\n",
-			       col, row, sub, occupant->name);
+			printf("Slot (%d,%d,L%d) sub %d/%d is currently occupied by '%s'.\n",
+			       col, row, layer, sub, sub_total, occupant->name);
 			char confirm[LINE_BUF_SIZE];
 			if (!read_line("Replace existing occupant (it will become unassigned)? [y/N]: ",
 			               confirm, sizeof(confirm))) {
@@ -1440,11 +1964,14 @@ static int prompt_assign_component_location(Component *comp,
 			}
 			occupant->grid_col = 0;
 			occupant->grid_row = 0;
+			occupant->grid_layer = 0;
 			occupant->sub_section = 0;
+			occupant->sub_total = 1;
 		}
 
 		comp->grid_col = col;
 		comp->grid_row = row;
+		comp->grid_layer = layer;
 		comp->sub_section = sub;
 		comp->sub_total = sub_total;
 		rebuild_storage_grid();
@@ -1508,10 +2035,17 @@ static int handle_component_actions(ComponentCategory *cat,
 				snprintf(status_msg, status_size, "Location unchanged.");
 			} else {
 				save_database();
-				snprintf(status_msg, status_size,
-				         "Moved '%s' to (%d,%d) sub %d/%d.",
-				         comp->name, comp->grid_col, comp->grid_row,
-				         comp->sub_section, comp->sub_total);
+				if (comp->sub_total > 1) {
+					snprintf(status_msg, status_size,
+					         "Moved '%s' to (%d,%d,L%d) sub %d/%d.",
+					         comp->name, comp->grid_col, comp->grid_row,
+					         comp->grid_layer, comp->sub_section, comp->sub_total);
+				} else {
+					snprintf(status_msg, status_size,
+					         "Moved '%s' to (%d,%d,L%d).",
+					         comp->name, comp->grid_col, comp->grid_row,
+					         comp->grid_layer);
+				}
 			}
 		}
 	}
@@ -1598,12 +2132,19 @@ static int handle_add_menu(char *status_msg, size_t status_size)
 	}
 
 	save_database();
-	if (is_valid_grid_coord(created->grid_col, created->grid_row)) {
-		snprintf(status_msg, status_size,
-		         "Added '%s' (%d %s) to '%s' at (%d,%d) sub %d/%d.",
-		         comp_name, qty, unit, target_cat->category_name,
-		         created->grid_col, created->grid_row,
-		         created->sub_section, created->sub_total);
+	if (is_valid_grid_coord(created->grid_col, created->grid_row, created->grid_layer)) {
+		if (created->sub_total > 1) {
+			snprintf(status_msg, status_size,
+			         "Added '%s' (%d %s) to '%s' at (%d,%d,L%d) sub %d/%d.",
+			         comp_name, qty, unit, target_cat->category_name,
+			         created->grid_col, created->grid_row, created->grid_layer,
+			         created->sub_section, created->sub_total);
+		} else {
+			snprintf(status_msg, status_size,
+			         "Added '%s' (%d %s) to '%s' at (%d,%d,L%d).",
+			         comp_name, qty, unit, target_cat->category_name,
+			         created->grid_col, created->grid_row, created->grid_layer);
+		}
 	} else {
 		snprintf(status_msg, status_size, "Added '%s' (%d %s) to '%s'.",
 		         comp_name, qty, unit, target_cat->category_name);
@@ -1715,9 +2256,9 @@ static void preview_component_entry_list(int cursor, void *user_data)
 {
 	const ComponentEntryList *list = (const ComponentEntryList *)user_data;
 	if (cursor >= 0 && cursor < list->count) {
-		render_3d_locator(0, 0, 0, list->entries[cursor].comp);
+		render_3d_locator(0, 0, 0, 0, list->entries[cursor].comp);
 	} else {
-		render_3d_locator(0, 0, 0, NULL);
+		render_3d_locator(0, 0, 0, 0, NULL);
 	}
 }
 
@@ -1798,45 +2339,65 @@ static int run_grid_explorer(void)
 {
 	int col = 1;
 	int row = 1;
+	int layer = 1;
 	int sub = 1;
+	int first_draw = 1;
 
 	while (1) {
-		StorageCell *cell = &storage_grid[row - 1][col - 1];
+		StorageCell *cell = &storage_grid[layer - 1][row - 1][col - 1];
 		if (sub < 1 || sub > cell->sub_count) {
 			sub = 1;
 		}
 
+		const char *eol = is_stdout_tty ? "\x1b[K\n" : "\n";
 		if (is_stdout_tty) {
-			printf("\x1b[2J\x1b[H");
+			if (first_draw) {
+				printf("\x1b[2J\x1b[H");
+				first_draw = 0;
+			} else {
+				printf("\x1b[H");
+			}
 		} else {
 			printf("\n");
 		}
 
-		printf("========================================\n");
-		printf("  3D Cabinet Grid Explorer\n");
-		printf("========================================\n");
+		printf("========================================%s", eol);
+		printf("  3D Matrix Explorer (%dx%dx%d)%s", GRID_COLS, GRID_ROWS, GRID_LAYERS, eol);
+		printf("========================================%s", eol);
 
-		render_3d_locator(col, row, sub, NULL);
+		render_3d_locator(col, row, layer, sub, NULL);
 
-		printf("\nBin (%d,%d) Contents:\n", col, row);
+		printf("%sBin (%d,%d,L%d %s) Contents:%s", eol, col, row, layer, layer_label(layer), eol);
 		for (int s = 0; s < cell->sub_count; s++) {
 			Component *c = cell->slots[s];
 			const char *marker = (s + 1 == sub) ? ">" : " ";
 			if (c != NULL) {
 				const ComponentCategory *cat = find_category_of_component(c);
-				printf("  %s Sub %d/%d: [%s] %s (%d %s)\n",
+				printf("  %s Sub %d/%d: [%s] %s (%d %s)%s",
 				       marker, s + 1, cell->sub_count,
 				       cat != NULL ? cat->category_name : "Unknown",
-				       c->name, c->quantity, c->unit);
+				       c->name, c->quantity, c->unit, eol);
 			} else {
-				printf("  %s Sub %d/%d: (empty)\n", marker, s + 1, cell->sub_count);
+				printf("  %s Sub %d/%d: (empty)%s", marker, s + 1, cell->sub_count, eol);
 			}
 		}
 
-		printf("\nControls: [Arrows/WASD] Move Bin  [1/2/3 or Tab/Space] Sub-section  [Q/Esc] Back\n");
+		printf("%sControls: [Arrows/WASD] Bin  [E/C or +/-/PgUp/PgDn] Layer  [1/2/3/Tab] Sub%s", eol, eol);
+		printf("          [P] Spin/Pause  [[/]] Rotate  [0] Reset View  [Q/Esc] Back%s", eol);
+		if (is_stdout_tty) {
+			printf("\x1b[J");
+		}
 		fflush(stdout);
 
-		InputKey key = read_input_key();
+		int timeout_ms = (is_stdout_tty && is_stdin_tty && spin_enabled)
+		                     ? VIEW_SPIN_INTERVAL_MS
+		                     : -1;
+		InputKey key = KEY_NONE;
+		if (!wait_for_input_key(timeout_ms, &key)) {
+			view_yaw += VIEW_AUTO_SPIN_STEP;
+			normalize_view_yaw();
+			continue;
+		}
 		switch (key) {
 		case KEY_EOF:
 			return -1;
@@ -1856,6 +2417,14 @@ static int run_grid_explorer(void)
 			col = (col % GRID_COLS) + 1;
 			sub = 1;
 			break;
+		case KEY_LAYER_UP:
+			layer = (layer % GRID_LAYERS) + 1;
+			sub = 1;
+			break;
+		case KEY_LAYER_DOWN:
+			layer = (layer - 2 + GRID_LAYERS) % GRID_LAYERS + 1;
+			sub = 1;
+			break;
 		case KEY_1:
 			sub = 1;
 			break;
@@ -1872,6 +2441,12 @@ static int run_grid_explorer(void)
 		case KEY_TAB:
 		case KEY_SELECT:
 			sub = (sub % cell->sub_count) + 1;
+			break;
+		case KEY_SPIN_TOGGLE:
+		case KEY_SPIN_LEFT:
+		case KEY_SPIN_RIGHT:
+		case KEY_SPIN_RESET:
+			handle_view_spin_key(key);
 			break;
 		case KEY_BACK:
 			return 0;
