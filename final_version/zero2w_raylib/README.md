@@ -35,12 +35,22 @@ Row layout (5 LEDs per row, 15 per layer, 45 total):
 
 **Remaining free GPIOs:** **25 GPIO pins** stay free for buzzers, physical buttons, RFID/barcode readers, or sensors.
 
-### 3. LED Color Meaning (Both Physical Strip & 3D On-Screen Preview)
-- **Pulsing Red:** Low stock (`quantity <= threshold`)
-- **Fast-Blinking Red:** Out of stock (`quantity == 0`)
-- **Solid Gold:** Currently selected compartment/sub-section on the touchscreen (locator light)
-- **Alternating Gold/Red:** Selected compartment that is *also* low on stock
-- **Soft Green / Off:** Stock OK (toggleable via **OK Green: ON/OFF**)
+### 3. Blue & Black Scale + LED Flash Patterns (Stock Count Indicator)
+The entire UI, 3D cabinet, and all 45 LEDs use a cohesive blue-and-black color scale—stock count is indicated by distinct flashing patterns:
+- **Solid ON:** Stock OK (`quantity > low_threshold`) *(toggleable via `OK: Solid / Off`)*
+- **Slow Blink (0.6 s on / 0.6 s off):** Low stock (`crit_threshold < quantity <= low_threshold`)
+- **Double Flash (2x quick pulses + pause):** Critical stock (`0 < quantity <= crit_threshold`)
+- **Rapid Flash (5 Hz strobe):** Out of stock (`quantity == 0`)
+- **Off:** Empty / unassigned slot
+
+### 4. On-Screen Controls
+- **Left Bucket Index:** Shows the selected bucket's location, LED index (`#0..44`), component type, item name, parsed value (e.g., `10K Ohms`, `100uH`, or `N/A`), stock count, active Low/Critical thresholds, live blue flash pattern indicator, Column-1 sub-slots, and flash key.
+- **Center 3D View:** Drag to orbit, tap any bin/sub-section to select, tap **`-` / `100%` / `+`** (or scroll / press `+`/`-`/`0`) to zoom smaller or bigger, and filter layers (`All`, `L1`, `L2`, `L3`).
+- **Right Controls Panel:**
+  - **`Edit`:** Adjust stock (`-10`, `-1`, `+1`, `+10`), tune per-item **Slow Blink (`Low`)** and **2x Flash (`Crit`)** thresholds (`-5`/`-1`/`+1`/`+5`), reset to global rules, move slots, and test the 45-LED strip.
+  - **`Find`:** Search components by name, type, or value—type on a keyboard or tap **`Touch Keys`** for the built-in capacitive on-screen keyboard, then tap any match to locate it in 3D.
+  - **`Low(N)`:** Adjust **Global Low** and **Global Critical** flash thresholds (`-5`/`-1`/`+1`/`+5`) and view/locate all currently flashing low-stock slots.
+  - **`All`:** Browse every item in the storage system.
 
 ---
 
@@ -71,7 +81,8 @@ This installs and enables `/etc/systemd/system/storage-3d.service` so the Pi Zer
 
 ### CLI Flags
 ```bash
-./storage_3d_raylib [--fullscreen|-f] [--kiosk] [--db ../database.db] [--led-cfg led_config.cfg]
+./storage_3d_raylib [--fullscreen|-f] [--kiosk] [--sleep-sec 60] [--db ../database.db] [--led-cfg led_config.cfg]
 ```
 - `--fullscreen` / `-f`: Fullscreen at native touchscreen resolution.
 - `--kiosk`: Fullscreen + hides mouse cursor + ignores accidental `ESC` (exits cleanly on `SIGTERM`, turning off all 45 LEDs).
+- `--sleep-sec <N>`: Seconds of inactivity before entering low-power sleep mode (default `60`; set `0` to disable). While asleep, the screen dims to black at 10 FPS and steady LEDs turn off while low-stock alert flashes remain active; any tap or keypress wakes the UI without triggering accidental clicks.

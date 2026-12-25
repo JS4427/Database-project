@@ -13,13 +13,16 @@
 #endif
 
 /*
- * WS2812B over Raspberry Pi SPI0 MOSI (GPIO 10, physical pin 19):
- *   At 2.4 MHz SPI clock, each SPI bit is ~417 ns.
- *   1 WS2812B bit -> 3 SPI bits: '0' = 0b100, '1' = 0b110.
- *   45 LEDs * 3 colors * 3 SPI bytes = 405 bytes + 96 reset zero bytes (>300us LOW).
+ * WS2812B over Raspberry Pi SPI0 MOSI (GPIO 10, physical pin 19) at 2.4 MHz.
+ * Uniform electric-blue LED color matching the blue/black app theme;
+ * flashing patterns indicate stock count.
  */
 #define WS2812_SPI_SPEED_HZ 2400000u
 #define WS2812_RESET_BYTES 96
+
+#define UNIFORM_LED_R 36u
+#define UNIFORM_LED_G 168u
+#define UNIFORM_LED_B 255u
 
 static void encode_ws2812_byte(uint8_t val, uint8_t out3[3])
 {
@@ -79,7 +82,6 @@ static void spi_push_frame(LedController *ctrl)
 		uint8_t g = (uint8_t)(((uint16_t)ctrl->pixels[i].g * br) / 255u);
 		uint8_t b = (uint8_t)(((uint16_t)ctrl->pixels[i].b * br) / 255u);
 
-		/* WS2812B expects GRB byte order */
 		encode_ws2812_byte(g, &tx[off]); off += 3;
 		encode_ws2812_byte(r, &tx[off]); off += 3;
 		encode_ws2812_byte(b, &tx[off]); off += 3;
@@ -102,12 +104,30 @@ static void set_config_defaults(LedConfig *cfg, const char *cfg_path)
 {
 	memset(cfg, 0, sizeof(*cfg));
 	cfg->default_threshold = LED_DEFAULT_LOW_THRESHOLD;
+	cfg->default_crit_threshold = LED_DEFAULT_CRIT_THRESHOLD;
 	cfg->brightness = 64;
-	cfg->show_ok_green = false;
+	cfg->show_ok_steady = true;
 	cfg->serpentine_wiring = true;
 	snprintf(cfg->spi_device, sizeof(cfg->spi_device), "%s", "/dev/spidev0.0");
 	snprintf(cfg->cfg_path, sizeof(cfg->cfg_path), "%s",
 	         (cfg_path && cfg_path[0]) ? cfg_path : "led_config.cfg");
+}
+
+void led_set_global_low_threshold(LedConfig *cfg, int low_thr)
+{
+	if (low_thr < 0) low_thr = 0;
+	if (low_thr > 100000) low_thr = 100000;
+	cfg->default_threshold = low_thr;
+	if (cfg->default_crit_threshold > cfg->default_threshold) {
+		cfg->default_crit_threshold = cfg->default_threshold;
+	}
+}
+
+void led_set_global_crit_threshold(LedConfig *cfg, int crit_thr)
+{
+	if (crit_thr < 0) crit_thr = 0;
+	if (crit_thr > cfg->default_threshold) crit_thr = cfg->default_threshold;
+	cfg->default_crit_threshold = crit_thr;
 }
 
 int led_config_load(LedConfig *cfg)
@@ -129,21 +149,29 @@ int led_config_load(LedConfig *cfg)
 		char *val = eq + 1;
 
 		if (strcmp(key, "default_threshold") == 0) {
-			int v = atoi(val);
-			if (v >= 0 && v <= 100000) cfg->default_threshold = v;
+			led_set_global_low_threshold(cfg, atoi(val));
+		} else if (strcmp(key, "default_crit_threshold") == 0) {
+			led_set_global_crit_threshold(cfg, atoi(val));
 		} else if (strcmp(key, "brightness") == 0) {
 			int v = atoi(val);
 			if (v < 8) v = 8;
 			if (v > 255) v = 255;
 			cfg->brightness = (uint8_t)v;
-		} else if (strcmp(key, "show_ok_green") == 0) {
-			cfg->show_ok_green = (atoi(val) != 0);
+		} else if (strcmp(key, "show_ok_steady") == 0 || strcmp(key, "show_ok_green") == 0) {
+			cfg->show_ok_steady = (atoi(val) != 0);
 		} else if (strcmp(key, "serpentine_wiring") == 0) {
 			cfg->serpentine_wiring = (atoi(val) != 0);
 		} else if (strcmp(key, "spi_device") == 0) {
 			snprintf(cfg->spi_device, sizeof(cfg->spi_device), "%s", val);
 		} else if (strncmp(key, "item:", 5) == 0) {
-			led_set_component_threshold(cfg, key + 5, atoi(val));
+			char *comma = strchr(val, ',');
+			if (comma != NULL) {
+				*comma = '\0';
+				led_set_component_thresholds(cfg, key + 5, atoi(val), atoi(comma + 1));
+			} else {
+				int low = atoi(val);
+				led_set_component_thresholds(cfg, key + 5, low, low / 2);
+			}
 		}
 	}
 
@@ -158,16 +186,18 @@ int led_config_save(const LedConfig *cfg)
 		return 0;
 	}
 
-	fprintf(f, "# LED & Low-Stock Config (45 per-slot WS2812B LEDs on Pi Zero 2 W GPIO 10)\n");
+	fprintf(f, "# Blue LED & Stock Flash-Pattern Config (45 per-slot LEDs on GPIO 10)\n");
 	fprintf(f, "default_threshold=%d\n", cfg->default_threshold);
+	fprintf(f, "default_crit_threshold=%d\n", cfg->default_crit_threshold);
 	fprintf(f, "brightness=%u\n", (unsigned)cfg->brightness);
-	fprintf(f, "show_ok_green=%d\n", cfg->show_ok_green ? 1 : 0);
+	fprintf(f, "show_ok_steady=%d\n", cfg->show_ok_steady ? 1 : 0);
 	fprintf(f, "serpentine_wiring=%d\n", cfg->serpentine_wiring ? 1 : 0);
 	fprintf(f, "spi_device=%s\n", cfg->spi_device);
 
 	for (int i = 0; i < cfg->override_count; i++) {
-		fprintf(f, "item:%s=%d\n", cfg->overrides[i].comp_name,
-		        cfg->overrides[i].threshold);
+		fprintf(f, "item:%s=%d,%d\n", cfg->overrides[i].comp_name,
+		        cfg->overrides[i].low_threshold,
+		        cfg->overrides[i].crit_threshold);
 	}
 
 	fclose(f);
@@ -195,25 +225,52 @@ void led_controller_shutdown(LedController *ctrl)
 	ctrl->hardware_active = false;
 }
 
+bool led_has_component_override(const LedConfig *cfg, const Component *comp)
+{
+	if (!comp) return false;
+	for (int i = 0; i < cfg->override_count; i++) {
+		if (strcmp(cfg->overrides[i].comp_name, comp->name) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 int led_get_component_threshold(const LedConfig *cfg, const Component *comp)
 {
 	if (!comp) return cfg->default_threshold;
 	for (int i = 0; i < cfg->override_count; i++) {
 		if (strcmp(cfg->overrides[i].comp_name, comp->name) == 0) {
-			return cfg->overrides[i].threshold;
+			return cfg->overrides[i].low_threshold;
 		}
 	}
 	return cfg->default_threshold;
 }
 
-void led_set_component_threshold(LedConfig *cfg, const char *comp_name, int threshold)
+int led_get_component_crit_threshold(const LedConfig *cfg, const Component *comp)
+{
+	if (!comp) return cfg->default_crit_threshold;
+	for (int i = 0; i < cfg->override_count; i++) {
+		if (strcmp(cfg->overrides[i].comp_name, comp->name) == 0) {
+			return cfg->overrides[i].crit_threshold;
+		}
+	}
+	return cfg->default_crit_threshold;
+}
+
+void led_set_component_thresholds(LedConfig *cfg, const char *comp_name,
+                                  int low_thr, int crit_thr)
 {
 	if (!comp_name || !comp_name[0]) return;
-	if (threshold < 0) threshold = 0;
+	if (low_thr < 0) low_thr = 0;
+	if (low_thr > 100000) low_thr = 100000;
+	if (crit_thr < 0) crit_thr = 0;
+	if (crit_thr > low_thr) crit_thr = low_thr;
 
 	for (int i = 0; i < cfg->override_count; i++) {
 		if (strcmp(cfg->overrides[i].comp_name, comp_name) == 0) {
-			cfg->overrides[i].threshold = threshold;
+			cfg->overrides[i].low_threshold = low_thr;
+			cfg->overrides[i].crit_threshold = crit_thr;
 			return;
 		}
 	}
@@ -221,8 +278,36 @@ void led_set_component_threshold(LedConfig *cfg, const char *comp_name, int thre
 		snprintf(cfg->overrides[cfg->override_count].comp_name,
 		         sizeof(cfg->overrides[cfg->override_count].comp_name),
 		         "%s", comp_name);
-		cfg->overrides[cfg->override_count].threshold = threshold;
+		cfg->overrides[cfg->override_count].low_threshold = low_thr;
+		cfg->overrides[cfg->override_count].crit_threshold = crit_thr;
 		cfg->override_count++;
+	}
+}
+
+void led_set_component_threshold(LedConfig *cfg, const char *comp_name, int low_thr)
+{
+	int cur_crit = cfg->default_crit_threshold;
+	for (int i = 0; i < cfg->override_count; i++) {
+		if (strcmp(cfg->overrides[i].comp_name, comp_name) == 0) {
+			cur_crit = cfg->overrides[i].crit_threshold;
+			break;
+		}
+	}
+	if (cur_crit > low_thr) cur_crit = low_thr;
+	led_set_component_thresholds(cfg, comp_name, low_thr, cur_crit);
+}
+
+void led_clear_component_override(LedConfig *cfg, const char *comp_name)
+{
+	if (!comp_name || !comp_name[0]) return;
+	for (int i = 0; i < cfg->override_count; i++) {
+		if (strcmp(cfg->overrides[i].comp_name, comp_name) == 0) {
+			for (int j = i; j + 1 < cfg->override_count; j++) {
+				cfg->overrides[j] = cfg->overrides[j + 1];
+			}
+			cfg->override_count--;
+			return;
+		}
 	}
 }
 
@@ -230,6 +315,62 @@ bool led_is_component_low(const LedConfig *cfg, const Component *comp)
 {
 	if (!comp) return false;
 	return comp->quantity <= led_get_component_threshold(cfg, comp);
+}
+
+StockFlashPattern led_get_component_pattern(const LedConfig *cfg, const Component *comp)
+{
+	if (!comp) return FLASH_OFF;
+	int low_thr = led_get_component_threshold(cfg, comp);
+	int crit_thr = led_get_component_crit_threshold(cfg, comp);
+	if (comp->quantity <= 0) {
+		return FLASH_RAPID_STROBE;
+	}
+	if (crit_thr > 0 && comp->quantity <= crit_thr) {
+		return FLASH_DOUBLE_PULSE;
+	}
+	if (comp->quantity <= low_thr) {
+		return FLASH_SLOW_BLINK;
+	}
+	return FLASH_SOLID;
+}
+
+const char *led_pattern_name(StockFlashPattern pat)
+{
+	switch (pat) {
+	case FLASH_OFF:          return "OFF (Empty)";
+	case FLASH_SOLID:        return "SOLID (OK)";
+	case FLASH_SLOW_BLINK:   return "SLOW BLINK (Low)";
+	case FLASH_DOUBLE_PULSE: return "2x FLASH (Crit)";
+	case FLASH_RAPID_STROBE: return "RAPID FLASH (0!)";
+	default:                 return "OFF";
+	}
+}
+
+float led_eval_pattern_intensity(StockFlashPattern pat, float time_sec, bool show_ok_steady)
+{
+	if (time_sec < 0.0f) time_sec = 0.0f;
+	switch (pat) {
+	case FLASH_OFF:
+		return 0.0f;
+	case FLASH_SOLID:
+		return show_ok_steady ? 0.55f : 0.0f;
+	case FLASH_SLOW_BLINK: {
+		float t = fmodf(time_sec, 1.2f);
+		return (t < 0.6f) ? 1.0f : 0.0f;
+	}
+	case FLASH_DOUBLE_PULSE: {
+		float t = fmodf(time_sec, 1.2f);
+		if (t < 0.14f) return 1.0f;
+		if (t >= 0.26f && t < 0.40f) return 1.0f;
+		return 0.0f;
+	}
+	case FLASH_RAPID_STROBE: {
+		float t = fmodf(time_sec, 0.20f);
+		return (t < 0.10f) ? 1.0f : 0.0f;
+	}
+	default:
+		return 0.0f;
+	}
 }
 
 int led_count_low_stock_items(const LedConfig *cfg, const StorageDB *db)
@@ -254,7 +395,6 @@ int led_slot_index(const LedConfig *cfg, int col, int row, int layer, int sub)
 		return 0;
 	}
 
-	/* Horizontal slot position within row (0..4): Col1 Sub1..3 -> 0..2, Col2 -> 3, Col3 -> 4 */
 	int x_slot = 0;
 	if (col == 1) {
 		if (sub < 1) sub = 1;
@@ -275,14 +415,26 @@ int led_slot_index(const LedConfig *cfg, int col, int row, int layer, int sub)
 	return global_row * LED_SLOTS_PER_ROW + slot_in_row;
 }
 
+static LedRGB scale_uniform_rgb(float intensity)
+{
+	if (intensity <= 0.0f) {
+		return (LedRGB){ 0, 0, 0 };
+	}
+	if (intensity > 1.0f) intensity = 1.0f;
+	return (LedRGB){
+		(uint8_t)((float)UNIFORM_LED_R * intensity),
+		(uint8_t)((float)UNIFORM_LED_G * intensity),
+		(uint8_t)((float)UNIFORM_LED_B * intensity)
+	};
+}
+
 void led_controller_update(LedController *ctrl, const StorageDB *db,
                            int sel_col, int sel_row, int sel_layer, int sel_sub,
-                           float time_sec)
+                           float time_sec, bool sleeping)
 {
 	memset(ctrl->pixels, 0, sizeof(ctrl->pixels));
 
-	/* Diagnostic chase: lights one slot at a time in strip order 0..44 */
-	if (ctrl->test_mode) {
+	if (ctrl->test_mode && !sleeping) {
 		int active_idx = ((int)(time_sec * 8.0f)) % LED_SLOT_COUNT;
 		ctrl->test_index = active_idx;
 		for (int l = 1; l <= GRID_LAYERS; l++) {
@@ -291,13 +443,11 @@ void led_controller_update(LedController *ctrl, const StorageDB *db,
 					int subs = storage_cell_max_subsections(c);
 					for (int s = 1; s <= subs; s++) {
 						int idx = led_slot_index(&ctrl->cfg, c, r, l, s);
-						if (idx == active_idx) {
-							ctrl->pixels[idx] = (LedRGB){ 0, 220, 255 };
-							ctrl->status[l - 1][r - 1][c - 1][s - 1] = SLOT_LED_SELECTED;
-						} else {
-							ctrl->pixels[idx] = (LedRGB){ 8, 12, 18 };
-							ctrl->status[l - 1][r - 1][c - 1][s - 1] = SLOT_LED_EMPTY;
-						}
+						float inten = (idx == active_idx) ? 1.0f : 0.0f;
+						ctrl->pixels[idx] = scale_uniform_rgb(inten);
+						ctrl->pattern[l - 1][r - 1][c - 1][s - 1] =
+						    (idx == active_idx) ? FLASH_SOLID : FLASH_OFF;
+						ctrl->slot_intensity[l - 1][r - 1][c - 1][s - 1] = inten;
 					}
 				}
 			}
@@ -305,10 +455,6 @@ void led_controller_update(LedController *ctrl, const StorageDB *db,
 		spi_push_frame(ctrl);
 		return;
 	}
-
-	float pulse = 0.675f + 0.325f * sinf(time_sec * 4.5f);
-	bool fast_blink = ((int)(time_sec * 5.0f) % 2) == 0;
-	bool alt_sel = ((int)(time_sec * 2.5f) % 2) == 0;
 
 	for (int l = 1; l <= GRID_LAYERS; l++) {
 		for (int r = 1; r <= GRID_ROWS; r++) {
@@ -318,34 +464,27 @@ void led_controller_update(LedController *ctrl, const StorageDB *db,
 					const Component *comp = cell->slots[s - 1];
 					bool is_sel = (c == sel_col && r == sel_row &&
 					               l == sel_layer && s == sel_sub);
-					bool is_zero = (comp != NULL && comp->quantity <= 0);
-					bool is_low = (comp != NULL && led_is_component_low(&ctrl->cfg, comp));
 
-					SlotLedStatus st = SLOT_LED_EMPTY;
-					LedRGB rgb = { 0, 0, 0 };
+					StockFlashPattern pat = led_get_component_pattern(&ctrl->cfg, comp);
+					float inten = 0.0f;
 
-					if (is_sel && is_low) {
-						st = SLOT_LED_SELECTED_LOW;
-						rgb = alt_sel ? (LedRGB){ 255, 200, 40 } : (LedRGB){ 255, 28, 28 };
-					} else if (is_sel) {
-						st = SLOT_LED_SELECTED;
-						rgb = (LedRGB){ 255, 200, 40 }; /* Locator gold */
-					} else if (is_zero) {
-						st = SLOT_LED_OUT_OF_STOCK;
-						rgb = fast_blink ? (LedRGB){ 255, 20, 20 } : (LedRGB){ 35, 0, 0 };
-					} else if (is_low) {
-						st = SLOT_LED_LOW_STOCK;
-						rgb = (LedRGB){ (uint8_t)(255.0f * pulse), 22, 18 };
-					} else if (comp != NULL) {
-						st = SLOT_LED_OK;
-						if (ctrl->cfg.show_ok_green) {
-							rgb = (LedRGB){ 18, 120, 48 };
+					if (sleeping) {
+						/* In sleep mode, turn off steady/selected LEDs; keep only low-stock alert flashes */
+						if (pat == FLASH_SLOW_BLINK || pat == FLASH_DOUBLE_PULSE ||
+						    pat == FLASH_RAPID_STROBE) {
+							inten = led_eval_pattern_intensity(pat, time_sec, false) * 0.55f;
+						}
+					} else {
+						inten = led_eval_pattern_intensity(pat, time_sec, ctrl->cfg.show_ok_steady);
+						if (is_sel && (pat == FLASH_SOLID || pat == FLASH_OFF)) {
+							inten = 1.0f;
 						}
 					}
 
-					ctrl->status[l - 1][r - 1][c - 1][s - 1] = st;
+					ctrl->pattern[l - 1][r - 1][c - 1][s - 1] = pat;
+					ctrl->slot_intensity[l - 1][r - 1][c - 1][s - 1] = inten;
 					int idx = led_slot_index(&ctrl->cfg, c, r, l, s);
-					ctrl->pixels[idx] = rgb;
+					ctrl->pixels[idx] = scale_uniform_rgb(inten);
 				}
 			}
 		}
@@ -361,13 +500,24 @@ LedRGB led_controller_get_slot_rgb(const LedController *ctrl,
 	return ctrl->pixels[idx];
 }
 
-SlotLedStatus led_controller_get_slot_status(const LedController *ctrl,
-                                            int col, int row, int layer, int sub)
+StockFlashPattern led_controller_get_slot_pattern(const LedController *ctrl,
+                                                  int col, int row, int layer, int sub)
 {
 	if (!storage_is_valid_coord(col, row, layer)) {
-		return SLOT_LED_EMPTY;
+		return FLASH_OFF;
 	}
 	int max_s = storage_cell_max_subsections(col);
 	if (sub < 1 || sub > max_s) sub = 1;
-	return ctrl->status[layer - 1][row - 1][col - 1][sub - 1];
+	return ctrl->pattern[layer - 1][row - 1][col - 1][sub - 1];
+}
+
+float led_controller_get_slot_intensity(const LedController *ctrl,
+                                        int col, int row, int layer, int sub)
+{
+	if (!storage_is_valid_coord(col, row, layer)) {
+		return 0.0f;
+	}
+	int max_s = storage_cell_max_subsections(col);
+	if (sub < 1 || sub > max_s) sub = 1;
+	return ctrl->slot_intensity[layer - 1][row - 1][col - 1][sub - 1];
 }
