@@ -16,7 +16,11 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-DB_PATH="$(cd "$APP_DIR/.." && pwd)/database.db"
+if [[ -f "$APP_DIR/database.db" ]]; then
+    DB_PATH="$APP_DIR/database.db"
+else
+    DB_PATH="$(cd "$APP_DIR/.." && pwd)/database.db"
+fi
 BIN_PATH="$APP_DIR/storage_3d_raylib"
 TARGET_USER="${SUDO_USER:-$USER}"
 TARGET_HOME="$(eval echo "~$TARGET_USER")"

@@ -1,3 +1,7 @@
 storage_3d_raylib
 *.o
 led_config.cfg
+.raylib-src/
+dist/
+storage_3d_pi_bundle/
+storage_3d_pi_bundle.tar.gz
