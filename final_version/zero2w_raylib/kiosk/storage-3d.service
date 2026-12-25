@@ -1,0 +1,22 @@
+[Unit]
+Description=3D Storage System Touchscreen Kiosk (Pi Zero 2 W DRM/KMS + 45 WS2812B LEDs)
+After=multi-user.target systemd-udev-settle.service
+Conflicts=getty@tty1.service
+
+[Service]
+Type=simple
+User=__USER__
+SupplementaryGroups=video input render spi
+WorkingDirectory=__APP_DIR__
+ExecStart=__APP_DIR__/storage_3d_raylib --kiosk --db __DB_PATH__ --led-cfg __APP_DIR__/led_config.cfg
+Restart=on-failure
+RestartSec=2
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+
+[Install]
+WantedBy=multi-user.target

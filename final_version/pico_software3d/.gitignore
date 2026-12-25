@@ -1,0 +1,4 @@
+sim_host
+*.o
+preview_*.ppm
+build/

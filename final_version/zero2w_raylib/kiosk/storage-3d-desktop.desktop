@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=3D Storage System
+Comment=Fullscreen 3D Storage Touchscreen UI with 45 WS2812B LEDs
+Exec=__APP_DIR__/storage_3d_raylib --kiosk --db __DB_PATH__ --led-cfg __APP_DIR__/led_config.cfg
+Path=__APP_DIR__
+Terminal=false
+X-GNOME-Autostart-enabled=true
